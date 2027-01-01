@@ -3,6 +3,7 @@
 /// them.
 namespace centrifuge
 
+/// A piece of what one side sends. Messages can be cut anywhere into these.
 @derive(Copy)
 pub struct TlsRecord {
     /// 20 switches to encryption, 21 is an alert, 22 a handshake, 23 data, and 24 a heartbeat.
@@ -14,6 +15,7 @@ pub struct TlsRecord {
     pub data: [u8]
 }
 
+/// What comes before the data of every record.
 pub const TLS_RECORD_HEADER: u64 = 5
 /// Encryption may add this much to the 16 KiB of a record.
 const TLS_DATA_MAX: u64 = 16_384 + 2_048
@@ -47,6 +49,7 @@ pub struct Tls {
     priv switched: bool = false
 }
 
+/// What was found next, and how far that is.
 @derive(Copy, Eq, std.Show)
 pub struct TlsStep {
     /// How many bytes to take away before the next call. It can be 0.
@@ -54,6 +57,7 @@ pub struct TlsStep {
     pub part: TlsPart
 }
 
+/// What was found in the bytes of one side.
 @derive(Copy, Eq, std.Show)
 pub enum TlsPart {
     /// A whole message of the handshake, of this kind. `Tls.message` has it until the next call.

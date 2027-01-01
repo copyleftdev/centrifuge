@@ -1,6 +1,7 @@
 /// Whether the checksums over a whole TCP, UDP, SCTP, ICMP, IGMP or GRE message are right.
 namespace centrifuge
 
+/// If a checksum is right.
 @derive(Copy, Eq, std.Show)
 pub enum Check {
     Good
@@ -11,12 +12,14 @@ pub enum Check {
     /// The sender left it out, as UDP over IPv4 may. SCTP may too if a layer inside has a better
     /// one (RFC 9653). It also is 0 if the sender's network card was still to make it.
     Absent
-    /// It can't be known from this frame, as part of the message isn't in it.
+    /// It can't be known from this frame: part of the message isn't in it, or the layers aren't
+    /// those of this frame.
     Unknown
 }
 
 /// Checks the checksum of the layer at `i`, which `spin` found in this same frame.
 pub fn Tube.check(t: Tube, frame: [u8], i: u64) -> Check requires i < t.len() {
+    if t.size != frame.len() { return .Unknown }
     let l = t.layer(i)
     let b = l.of(frame)
     if l.kind is .Ipv4 { return good(checksum(frame[l.at..l.body]) == 0) }
@@ -72,7 +75,7 @@ priv fn Tube.with_pseudo(t: Tube, frame: [u8], i: u64, protocol: u8) -> Check {
                 return compare(pseudo_header(h[8..24], to, protocol, length), b, protocol)
             }
             .Routing => {
-                let r = Routing.of(h) catch { Fault { .. } => return .Unknown }
+                let r = Ipv6Routing.of(h) catch { Fault { .. } => return .Unknown }
                 if r.left() == 0 { continue }
                 let .Some(p) = final_target(r, l.at) else { return .Unknown }
                 last = .Some(p)
@@ -85,7 +88,7 @@ priv fn Tube.with_pseudo(t: Tube, frame: [u8], i: u64, protocol: u8) -> Check {
 }
 
 /// Where the address of the last stop is, for the types of routing header that give it.
-priv fn final_target(r: Routing, at: u64) -> Option<(u64, u64)> {
+priv fn final_target(r: Ipv6Routing, at: u64) -> Option<(u64, u64)> {
     if r.size() < 24 { return .None }
     match r.kind() {
         0 | 2 => .Some((at + r.size() - 16, at + r.size()))

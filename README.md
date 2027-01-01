@@ -19,27 +19,34 @@ tube.stop()                                            // why there are no more 
 - **Exact about what is wrong.** A fault says where, and whether bytes are missing or a value can't be.
   A frame that the capture cut (`Cut`) isn't a broken one (`Bad`).
 
+Names mean the same everywhere:
+
+- `X.of(bytes)` reads a header and checks that all of it is there. Then its fields can't fail.
+- `size()` is how long the header is with its options, and `X_SIZE` how long it is at least.
+- `kind()` or `protocol()` says what a header carries, and `follows()` which IP header or protocol
+  comes next. `sum()` is the checksum as sent.
+- `next()` goes through things whose sizes differ, and faults where one is wrong. Lists whose items
+  all have the same size have `len()` and `at(i)`.
+- `read()` says what an option or an extension means. What isn't known is `Other`, not a fault.
+
 ## Fragments and streams
 
-```blood
-let fragments = centrifuge.Fragments.new(.{})
-let streams = centrifuge.Streams.new(.{}, key)         // 16 secret random bytes
+`Rotor` does the layers, puts fragments together, and sorts TCP into streams:
 
-// In a loop over the frames, after `spin`:
-let packet = match fragments.add(frame, tube, time) {
-    .Unbroken => frame[..]
-    .Packet => { fragments.spin(mut tube); fragments.packet() }  // now `tube` is about this one
-    _ => continue                                      // a piece of a packet, or refused
-}
-if streams.add(packet, tube) is .Turn(t) {
-    let bytes = streams.ready(t.flow, t.side)          // in order, each byte once
-    streams.consume(t.flow, t.side, bytes.len())
+```blood
+let rotor = centrifuge.Rotor.new(.{}, .{}, key)        // 16 secret random bytes
+
+let taken = rotor.add(frame, wire, .Ethernet, time)
+let packet = rotor.packet(frame)                       // the whole packet, if this completed one
+if rotor.tube.find(.Udp) is .Some(l) { let data = l.payload(packet) }
+if taken.fed is .Turn(t) {
+    let bytes = rotor.streams.ready(t.flow, t.side)    // in order, each byte once
+    rotor.streams.consume(t.flow, t.side, bytes.len())
 }
 ```
 
-`tube` only fits the bytes that it was made from. With others, these functions trap.
-
-`examples/follow` is a whole program that does this.
+`examples/follow` is a whole program that does this. `Fragments` and `Streams` can be used on their
+own too. They refuse a frame that is longer or shorter than the one that the layers are from.
 
 - **Memory is fixed.** It is all taken at the start. By default that is 4 MiB for 64 packets in
   fragments, and 32 MiB for the unread bytes of 4,096 connections. When it is full, the oldest goes,
@@ -157,7 +164,7 @@ message and holds all of it. QUIC's drafts before version 1 are only recognised.
 |---|---|
 | Against Wireshark | `spec/compare.py` compares 302 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,524 frames are the same in every field. In 806 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 46 the two differ on purpose, and the script gives the reason. |
 | Made-up packets | The public captures have few IGMP, SCTP, DHCP, DHCPv6 and NTP packets, so `spec/made_up.py`, which shares no code with the library, writes 5,000 of each. In two such sets, 2.2 million values agree with tshark. Two things differ on purpose: one IGMP field is the coded byte there and seconds here, and when both names of a DHCP message hold options, tshark reads them in the other order than RFC 2131 says. |
-| Damaged input | 6 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. |
+| Damaged input | 6 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. 600,000 frames were also given with the layers of another one, which never traps either. |
 | Real connections | `spec/real_traffic.py` lets 48 streams and 40 large datagrams of the Linux kernel cross a link that loses 3% of packets, repeats 2% and reorders them. In 6 runs of 8 to 10 MB, every byte was the one that the receiving program got. With about 75 frames taken out of each capture, exactly the missing bytes were reported as holes. |
 | Real TLS and HTTP | `spec/real_talk.py` records curl, OpenSSL and a pipelining client talking to nginx, once over a good link and once over one that loses 2% of packets. It covers TLS 1.2 and 1.3, a retry, refusals, client certificates, long certificate chains, HEAD, ranges, chunks both ways, compression, and HTTP/2 with parallel streams and long fields. In 45 recordings of each, 268,813 and 258,944 values are the same as in tshark, and 8,270 more on the bad link are in connections that tshark gave up on. On the good link it once missed an upload that was read here with the right checksum; why isn't known. Every whole file and every upload has the length and checksum of the original. Ranges and compressed bodies aren't compared, and tshark loses its way in the HTTP/1 pipeline, so there only the bodies are checked. |
 | Made-up HTTP/2 | `spec/made_up_http2.py` does what those programs rarely do: padding, pushes, blocks cut anywhere, tables that change their size. In 2,000 connections, all 954,569 values are the same as in tshark. The 12 examples of the HPACK RFC come out right, and 80,000 connections are heard as they were said, however they are cut into pieces. 160,000 damaged ones don't trap. |
@@ -165,7 +172,7 @@ message and holds all of it. QUIC's drafts before version 1 are only recognised.
 | Made-up QUIC | `spec/made_up_quic.py`, which has its own encryption, does what those programs rarely do: version 2, changes of version, hellos cut anywhere, out of order and repeated. In two sets of 2,000 connections, all 727,873 values are the same as in tshark. The examples of RFC 9001 and RFC 9369 open right. 80,000 more hellos are heard as they were said, and as many damaged ones don't trap. |
 | Made-up TLS and HTTP | 80,000 HTTP connections and 60,000 TLS handshakes are heard as they were said, however they are cut into pieces. 700,000 damaged ones don't trap, and the cut changes nothing there either. |
 | Made-up connections | 1,000 seeds of a simulated network for streams and for fragments each, with loss, repeats, other segment boundaries, and sequence numbers that pass zero. |
-| The tests themselves | `spec/mistakes.py` plants 306 mistakes, one at a time. All are caught. |
+| The tests themselves | `spec/mistakes.py` plants 318 mistakes, one at a time. All are caught. |
 | Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 18 ns a frame, 52 ns with all checksums, and 78 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 18 to 19 ns for its layers. |
 
 tshark can't read 14 of the files at all, so those weren't compared.

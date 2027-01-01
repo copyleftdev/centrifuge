@@ -54,7 +54,7 @@ fn State.http2(
         }
         .Piece | .SettingsSeen | .Ping { .. } | .Other { .. } => {}
     }
-    s.streams.consume(flow, side, x.used)
+    s.rotor.streams.consume(flow, side, x.used)
     true
 }
 

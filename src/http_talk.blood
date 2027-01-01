@@ -39,6 +39,7 @@ const WAITING_MAX: u64 = 32
 /// A chunk starts with a line that has its size. It can have more, which nobody uses.
 const CHUNK_LINE_MAX: u64 = 1_024
 
+/// What was found next, and how far that is.
 @derive(Copy, Eq, std.Show)
 pub struct HttpStep {
     /// How many bytes to take away before the next call. It can be 0.
@@ -256,6 +257,7 @@ priv fn Http.last_fields(
 @derive(Copy, Eq, std.Show)
 pub enum Speech { Tls, Http, Http2, Other, TooFew }
 
+/// Looks at one direction only. Ask again with more bytes if there are too few.
 pub fn speech(b: [u8]) -> Speech {
     if b.len() == 0 { return .TooFew }
     if b[0] == 0 {

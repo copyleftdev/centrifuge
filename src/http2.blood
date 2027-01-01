@@ -9,6 +9,7 @@ const HTTP2_PREFACE: [u8; 24] = [
 /// How long a frame may be, unless the other side allows more.
 const HTTP2_FRAME: u64 = 16_384
 
+/// The header of a frame.
 @derive(Copy)
 pub struct Http2Frame {
     pub length: u64
@@ -68,6 +69,7 @@ priv fn Http2Side.new(limit: u64) -> Http2Side {
     Http2Side { block: Vec.filled(limit, 0), hpack: Hpack.new(limit) }
 }
 
+/// What was found next, and how far that is.
 @derive(Copy, Eq, std.Show)
 pub struct Http2Step {
     /// How many bytes to take away before the next call.
@@ -109,6 +111,7 @@ pub fn Http2.fields(h: Http2, side: u64) -> HpackFields requires side < 2 {
     h.sides[side].hpack.fields()
 }
 
+/// The first field with this name in the last head of this side. Names are in small letters.
 pub fn Http2.field(h: Http2, side: u64, name: str) -> Option<[u8]> requires side < 2 {
     h.sides[side].hpack.field(name)
 }
@@ -302,9 +305,11 @@ priv fn Http2.settings(mut h: Http2, side: u64, b: [u8]) fails { Fault } {
     }
 }
 
+/// The settings in a frame of that kind.
 @derive(Copy)
 pub struct Http2Settings { priv raw: [u8], priv at: u64 = 0 }
 
+/// For example, id 3 is how many streams may be open, and 4 is their window.
 @derive(Copy)
 pub struct Http2Setting {
     /// 1 is the size of the table, 2 allows pushes, 3 is the number of streams, 4 the window, 5 the

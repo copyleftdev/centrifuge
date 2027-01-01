@@ -459,7 +459,7 @@ test "QUIC: headers that can't be" {
     assert q.next(0, names)? == hidden(46, .Other) && !centrifuge.quic_starts(names)
     let list: Vec<u8> = [0x80, 0, 0, 0, 0, 1, 7, 2, 8, 8, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf]
     let v = centrifuge.QuicPacket.of(list)?
-    assert v.kind is .Versions && v.target.eq([7]) && v.source.eq([8, 8]) && v.data.len() == 8
+    assert v.kind is .Versions && v.target.eq([7]) && v.source.eq([8, 8]) && v.versions().len() == 2
     assert q.next(1, list)? == .Some(centrifuge.QuicStep { used: 18, part: .Versions })
     assert (try centrifuge.QuicPacket.of(list[..17])) is .Err(_)
     assert (try centrifuge.QuicPacket.of(list[..10])) is .Err(_)
@@ -485,7 +485,7 @@ test "QUIC: parameters" {
         17, 8, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf, 12, 0, 0x6a, 0xb2, 1, 5, 14, 2, 8, 9
     ])
     if p.next()? is .Some(x) {
-        if x.read()? is .Versions { chosen, all } { assert chosen == 1 && all.len() == 4 } else {
+        if x.read()? is .Versions { chosen, all } { assert chosen == 1 && all.len() == 1 } else {
             assert false
         }
     }

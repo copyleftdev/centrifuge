@@ -1,0 +1,143 @@
+/// Tests of the single call for layers, fragments and streams.
+namespace centrifuge.rotor_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+fn ipv4(id: u64, flags: u64, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0x45, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    b.put_u16_be(2, (20 + data.len()).to_u16())
+    b.put_u16_be(4, id.to_u16())
+    b.put_u16_be(6, flags.to_u16())
+    let sum = centrifuge.checksum(b)
+    b.put_u16_be(10, sum)
+    b.push_bytes(data)
+    b
+}
+
+/// A segment from port 80 to port 90, with the right checksum.
+fn segment(sequence: u64, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 80, 0, 90, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x10, 0, 0, 0, 0, 0, 0]
+    b.put_u16_be(6, sequence.to_u16())
+    b.push_bytes(data)
+    let pseudo = centrifuge.pseudo_header([10, 0, 0, 1], [10, 0, 0, 2], 6, b.len())
+    let sum = pseudo.add(b).finish()
+    b.put_u16_be(16, sum)
+    b
+}
+
+const SMALL: centrifuge.StreamLimits = .{ connections: 4, buffers: 4, window: 4_096 }
+
+fn rotor() -> centrifuge.Rotor { centrifuge.Rotor.new(.{ packets: 2 }, SMALL, [7; 16]) }
+
+fn add(mut r: centrifuge.Rotor, b: [u8]) -> centrifuge.Taken { r.add(b, b.len(), .Raw, 0) }
+
+test "rotor: a segment in fragments is heard once, when it is whole" {
+    let r = rotor()
+    let data: Vec<u8> = [i.to_u8() for i in 0..100]
+    let whole = segment(1, data)
+    let one = ipv4(5, 0x2000, whole[..80])
+    let two = ipv4(5, 10, whole[80..])
+    let a = add(mut r, one)
+    // The header is in this piece, but nothing says yet if its data is right.
+    assert a.mended is .Waiting && a.fed is .NotTcp && r.packet(one).eq(one)
+    let b = add(mut r, two)
+    assert b.mended is .Packet
+    let .Turn(t) = b.fed else { assert false; return }
+    assert t.opened && t.fresh == 100 && r.streams.ready(t.flow, t.side).eq(data)
+    // The layers are those of the packet, and not of the frame.
+    let packet = r.packet(two)
+    let .Some(l) = r.tube.find(.Tcp) else { assert false; return }
+    assert packet.len() == 140 && l.of(packet).eq(whole)
+    assert r.tube.check(packet, 1) is .Good
+    // The next frame has nothing to do with it.
+    let three = ipv4(6, 0, segment(101, [1, 2, 3]))
+    let c = add(mut r, three)
+    assert c.mended is .Unbroken && r.packet(three).eq(three)
+    let .Turn(u) = c.fed else { assert false; return }
+    assert u.flow == t.flow && !u.opened && u.fresh == 3
+}
+
+test "rotor: what was refused isn't heard" {
+    let r = rotor()
+    let whole = segment(1, [9; 60])
+    let _ = add(mut r, ipv4(5, 0x2000, whole[..40]))
+    let other = whole[..40].to_vec()
+    other[39] = 8
+    let a = add(mut r, ipv4(5, 0x2000, other))
+    assert a.mended == .Refused(.Conflict) && a.fed is .NotTcp
+    let b = add(mut r, ipv4(5, 5, whole[40..]))
+    assert b.mended == .Refused(.Conflict) && b.fed is .NotTcp
+}
+
+test "a tube of another frame is refused" {
+    let r = rotor()
+    let long = ipv4(1, 0, segment(1, [9; 60]))
+    let short = ipv4(2, 0, segment(61, [9; 10]))
+    let _ = add(mut r, long)
+    assert r.fragments.add(short, r.tube, 0) == .Refused(.Mismatch)
+    assert r.streams.add(short, r.tube) is .Mismatch
+    assert r.tube.check(short, 1) is .Unknown && r.tube.network(short, 1) is .None
+}
+
+test "a network isn't read from another frame" {
+    // IP and UDP to the port of VXLAN, network 9, and an Ethernet frame inside.
+    let inner: Vec<u8> = Vec.filled<u8>(14, 0)
+    inner.push_bytes([1, 2, 3])
+    let b = ipv4(1, 0, [0, 1, 0x12, 0xb5, 0, 33, 0, 0, 8, 0, 0, 0, 0, 0, 9, 0])
+    b[9] = 17
+    b.put_u16_be(2, 53)
+    b.push_bytes(inner)
+    b.push_bytes([0, 0])
+    b.put_u16_be(2, b.len().to_u16())
+    b.put_u16_be(24, (b.len() - 20).to_u16())
+    let t = centrifuge.Tube.new()
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    assert t.layer(3).kind is .Ethernet && t.network(b, 3) == .Some(9)
+    assert t.network(b[..b.len() - 1], 3) is .None
+}
+
+test "layers never trap on bytes that they aren't of" (seed: u64) {
+    let d = Dice { state: seed }
+    let r = rotor()
+    for _ in 0..200 {
+        let data: Vec<u8> = [d.roll().to_u8() for _ in 0..d.below(60)]
+        let b = if d.below(2) == 0 { ipv4(d.below(4), d.below(2) << 13, segment(1, data)) } else {
+            ipv4(d.below(4), d.below(20), data)
+        }
+        let _ = add(mut r, b)
+        // The same length half of the time, which can't be told from the right frame.
+        let size = if d.below(2) == 0 { r.packet(b).len() } else { d.below(150) }
+        let other: Vec<u8> = [d.roll().to_u8() for _ in 0..size]
+        if size > 0 && d.below(2) == 0 { other[0] = 0x45 }
+        for i in 0..r.tube.len() {
+            let _ = r.tube.check(other, i)
+            let _ = r.tube.network(other, i)
+        }
+        let _ = r.streams.add(other, r.tube)
+        let _ = r.fragments.add(other, r.tube, 0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn all(mut r: centrifuge.Rotor, one: [u8], two: [u8]) -> u64 {
+    let _ = add(mut r, one)
+    let _ = add(mut r, two)
+    r.packet(two).len()
+}
+
+test "rotor: no frame allocates anything" {
+    let r = rotor()
+    let whole = segment(1, [9; 60])
+    assert all(mut r, ipv4(5, 0x2000, whole[..40]), ipv4(5, 5, whole[40..])) == 100
+}

@@ -13,15 +13,15 @@ struct Pair {
 /// The addresses and ports of a datagram, those of its source first, and where its data is.
 fn State.ends(s: State, b: [u8]) -> Option<(Vec<u8>, Vec<u8>, u64, u64)> {
     let (source, target): (Vec<u8>, Vec<u8>) = ([], [])
-    for i in 0..s.tube.len() {
-        let l = s.tube.layer(i)
+    for i in 0..s.rotor.tube.len() {
+        let l = s.rotor.tube.layer(i)
         if l.kind is .Ipv4 || l.kind is .Ipv6 {
             let (at, size): (u64, u64) = if l.kind is .Ipv4 { (12, 4) } else { (8, 16) }
             source = b[l.at + at..l.at + at + size].to_vec()
             target = b[l.at + at + size..l.at + at + 2 * size].to_vec()
         }
         if l.kind is .Udp {
-            if s.tube.check(b, i) is .Bad { return .None }
+            if s.rotor.tube.check(b, i) is .Bad { return .None }
             source.push_bytes(b[l.at..l.at + 2])
             target.push_bytes(b[l.at + 2..l.at + 4])
             return .Some((source, target, l.body, l.end))
@@ -40,7 +40,7 @@ fn State.datagram(mut s: State, b: [u8]) {
         if p.client.eq(target) && p.server.eq(source) { at = k; side = 1 }
     }
     if at == s.pairs.len() {
-        if s.tube.find(.Quic) is .None { return }
+        if s.rotor.tube.find(.Quic) is .None { return }
         let talk = Talk.new()
         talk.ports = [
             std.bytes.load_u16_be(source, source.len() - 2)
@@ -104,9 +104,10 @@ fn State.quic_head(mut s: State, flow: u64, side: u64, p: centrifuge.QuicPacket)
             s.say(flow, side, "quic.retry_integrity_tag", hex(p.data))
         }
         .Versions => {
-            for i in 0..p.data.len() / 4 {
-                let v = std.bytes.load_u32_be(p.data, 4 * i).to_u64()
-                s.say(flow, side, "quic.supported_version", hex_number(v, 8))
+            let all = p.versions()
+            for i in 0..all.len() {
+                let text = hex_number(all.at(i).to_u64(), 8)
+                s.say(flow, side, "quic.supported_version", text)
             }
         }
         _ => {}
@@ -185,9 +186,9 @@ fn State.quic_parameters(
             .Versions { chosen, all: others } => {
                 let text = hex_number(chosen.to_u64(), 8)
                 s.say(flow, side, "tls.quic.parameter.vi.chosen_version", text)
-                for i in 0..others.len() / 4 {
-                    let v = std.bytes.load_u32_be(others, 4 * i).to_u64()
-                    s.say(flow, side, "tls.quic.parameter.vi.other_version", hex_number(v, 8))
+                for i in 0..others.len() {
+                    let text = hex_number(others.at(i).to_u64(), 8)
+                    s.say(flow, side, "tls.quic.parameter.vi.other_version", text)
                 }
             }
             .Mark | .Other => {}

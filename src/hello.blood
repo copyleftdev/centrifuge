@@ -9,8 +9,8 @@ pub struct TlsClientHello {
     pub version: u16
     pub random: [u8]
     pub session: [u8]
-    /// Numbers of 2 bytes, the best first.
-    pub ciphers: [u8]
+    /// The best first.
+    pub ciphers: U16s
     pub compressions: [u8]
     pub extensions: TlsExtensions
 }
@@ -41,7 +41,7 @@ pub fn TlsClientHello.of(b: [u8]) -> TlsClientHello fails { Fault } {
     let end = sized(b, compressions, 1)?
     TlsClientHello {
         version: std.bytes.load_u16_be(b, 0), random: b[2..session]
-        session: b[session + 1..ciphers], ciphers: b[ciphers + 2..compressions]
+        session: b[session + 1..ciphers], ciphers: U16s { raw: b[ciphers + 2..compressions] }
         compressions: b[compressions + 1..end], extensions: extensions(b, end, false)?
     }
 }
@@ -78,9 +78,11 @@ pub fn TlsClientHello.server(h: TlsClientHello) -> Option<[u8]> fails { Fault } 
     .None
 }
 
+/// The extensions of a hello.
 @derive(Copy)
 pub struct TlsExtensions { priv raw: [u8], priv at: u64, priv end: u64, priv server: bool }
 
+/// `read` says what it means.
 @derive(Copy)
 pub struct TlsExtension {
     pub kind: u16
@@ -109,17 +111,17 @@ priv fn extension_at(b: [u8], at: u64, server: bool) -> (TlsExtension, u64) fail
     (TlsExtension { kind: std.bytes.load_u16_be(b, at), data: b[at + 4..end], server }, end)
 }
 
-/// What an extension says. Lists of numbers are 2 bytes each, the best first.
+/// What an extension says. Lists have the best first.
 @derive(Copy)
 pub enum TlsExtensionData {
     /// The name of the server.
     Server([u8])
     /// What is to be spoken inside, like `h2` or `http/1.1`.
     Protocols(TlsNames)
-    Versions([u8])
+    Versions(U16s)
     Version(u16)
-    Groups([u8])
-    Signatures([u8])
+    Groups(U16s)
+    Signatures(U16s)
     /// The client's keys, one for each group that it thinks the server takes.
     Keys(TlsKeys)
     Key(TlsKey)
@@ -130,6 +132,7 @@ pub enum TlsExtensionData {
     Other
 }
 
+/// A public key for the exchange, and the group it is from.
 @derive(Copy)
 pub struct TlsKey { pub group: u16, pub key: [u8] }
 
@@ -163,10 +166,10 @@ priv fn whole(b: [u8], width: u64) fails { Fault } {
     if sized(b, 0, width)? != b.len() { fail Fault { why: .Value, at: 0 } }
 }
 
-priv fn numbers(b: [u8], width: u64) -> [u8] fails { Fault } {
+priv fn numbers(b: [u8], width: u64) -> U16s fails { Fault } {
     whole(b, width)?
     if (b.len() - width) % 2 != 0 { fail Fault { why: .Value, at: 0 } }
-    b[width..]
+    U16s { raw: b[width..] }
 }
 
 /// A list that may have one name of each kind, and there never was another kind than 0.
@@ -177,6 +180,7 @@ priv fn server_name(b: [u8]) -> [u8] fails { Fault } {
     b[5..]
 }
 
+/// The names of protocols, the best first.
 @derive(Copy)
 pub struct TlsNames { priv raw: [u8], priv at: u64 = 2 }
 
@@ -187,6 +191,7 @@ pub fn TlsNames.next(mut n: TlsNames) -> Option<[u8]> fails { Fault } {
     .Some(n.raw[start..n.at])
 }
 
+/// The client's keys.
 @derive(Copy)
 pub struct TlsKeys { priv raw: [u8], priv at: u64 = 2 }
 

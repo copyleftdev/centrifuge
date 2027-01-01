@@ -32,9 +32,9 @@ fn show_quic(mut out: std.bytes.Bytes, b: [u8]) fails { centrifuge.Fault } {
                 put_bytes(mut out, "quic.retry_integrity_tag", p.data)
             }
             .Versions => {
-                for i in 0..p.data.len() / 4 {
-                    let v = std.bytes.load_u32_be(p.data, 4 * i)
-                    put_hex(mut out, "quic.supported_version", v.to_u64(), 8)
+                let all = p.versions()
+                for i in 0..all.len() {
+                    put_hex(mut out, "quic.supported_version", all.at(i).to_u64(), 8)
                 }
             }
             .Short | .Other => {}

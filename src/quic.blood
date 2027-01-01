@@ -2,12 +2,15 @@
 /// the frames and parameters of the first ones. `Quic` opens those.
 namespace centrifuge
 
+/// The version of RFC 9000.
 pub const QUIC_1: u32 = 1
+/// The version of RFC 9369. It is the same, but with other keys and numbers.
 pub const QUIC_2: u32 = 0x6b33_43cf
 /// The longest name of a connection in both versions.
 const QUIC_ID_MAX: u64 = 20
 const QUIC_TAG: u64 = 16
 
+/// What a packet is for.
 @derive(Copy, Eq, std.Show)
 pub enum QuicKind {
     Initial
@@ -23,6 +26,7 @@ pub enum QuicKind {
     Other
 }
 
+/// The part of a packet that isn't secret.
 @derive(Copy)
 pub struct QuicPacket {
     pub kind: QuicKind
@@ -33,12 +37,17 @@ pub struct QuicPacket {
     pub source: [u8]
     /// Proves the client's address. Only `Initial` and `Retry` have it.
     pub token: [u8]
-    /// What is left: the versions, 4 bytes each, the 16 bytes that prove a `Retry`, or all from the
+    /// What is left: the `versions`, the 16 bytes that prove a `Retry`, or all from the
     /// number of the packet on, which is encrypted.
     pub data: [u8]
     /// How long the packet is. Others may follow in the same datagram.
     pub size: u64
     priv first: u8
+}
+
+/// The versions that the server speaks. Empty unless the kind is `Versions`.
+pub fn QuicPacket.versions(p: QuicPacket) -> U32s {
+    U32s { raw: if p.kind is .Versions { p.data } else { p.data[..0] } }
 }
 
 /// The packet at the start. Short ones don't say how long the name of their target is, so without
@@ -142,6 +151,7 @@ fn varint(b: [u8], at: u64) -> (u64, u64) fails { Fault } {
 @derive(Copy)
 pub struct QuicFrames { priv raw: [u8], priv at: u64 = 0 }
 
+/// What the first packets can have in them.
 @derive(Copy)
 pub enum QuicFrame {
     /// So many bytes of it.
@@ -253,6 +263,7 @@ priv fn ranges_end(b: [u8], from: u64, largest: u64, count: u64) -> u64 fails { 
 @derive(Copy)
 pub struct QuicParameters { priv raw: [u8], priv at: u64 = 0 }
 
+/// `read` says what it means.
 @derive(Copy)
 pub struct QuicParameter { pub kind: u64, pub data: [u8] }
 
@@ -267,6 +278,7 @@ pub fn QuicParameters.next(mut p: QuicParameters) -> Option<QuicParameter> fails
     .Some(QuicParameter { kind, data: p.raw[data..p.at] })
 }
 
+/// What a parameter says.
 @derive(Copy)
 pub enum QuicParameterData {
     /// Limits, in bytes, streams, connections or milliseconds.
@@ -275,8 +287,8 @@ pub enum QuicParameterData {
     Mark
     /// The name that the client has for the connection.
     Source([u8])
-    /// The version it uses, and all it could use, 4 bytes each (RFC 9368).
-    Versions { chosen: u32, all: [u8] }
+    /// The version it uses, and all it could use (RFC 9368).
+    Versions { chosen: u32, all: U32s }
     Other
 }
 
@@ -295,7 +307,7 @@ pub fn QuicParameter.read(p: QuicParameter) -> QuicParameterData fails { Fault }
         }
         17 => {
             groups(b, 4)?
-            .Versions { chosen: std.bytes.load_u32_be(b, 0), all: b[4..] }
+            .Versions { chosen: std.bytes.load_u32_be(b, 0), all: U32s { raw: b[4..] } }
         }
         _ => .Other
     }

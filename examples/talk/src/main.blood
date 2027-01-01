@@ -24,9 +24,7 @@ struct Talk {
 }
 
 struct State {
-    tube: centrifuge.Tube
-    fragments: centrifuge.Fragments
-    streams: centrifuge.Streams
+    rotor: centrifuge.Rotor
     talks: Vec<Talk>
     pairs: Vec<Pair>
     out: std.bytes.Bytes
@@ -47,8 +45,7 @@ pub fn main()
         let file = std.sys.Fs.read(path)?
         // The key only has to be secret if somebody can send traffic while this runs.
         let s = State {
-            tube: centrifuge.Tube.new(), fragments: centrifuge.Fragments.new(.{})
-            streams: centrifuge.Streams.new(LIMITS, [0; 16])
+            rotor: centrifuge.Rotor.new(.{}, LIMITS, [0; 16])
             talks: [Talk.new() for _ in 0..CONNECTIONS], pairs: [], out: std.bytes.Bytes.new()
         }
         s.out.push_str("file\t$path\n")
@@ -62,32 +59,25 @@ pub fn main()
 }
 
 fn State.frame(mut s: State, b: [u8], f: centrifuge.Frame) {
-    centrifuge.spin(b, f.wire, centrifuge.Link.of(f.link), mut s.tube)
-    match s.fragments.add(b, s.tube, f.time) {
-        .Unbroken => s.feed(b)
-        .Packet => {
-            let whole = s.fragments.packet().to_vec()
-            s.fragments.spin(mut s.tube)
-            s.feed(whole)
-        }
-        _ => {}
-    }
-}
-
-fn State.feed(mut s: State, b: [u8]) {
-    if s.tube.find(.Udp) is .Some(_) { return s.datagram(b) }
-    let .Turn(t) = s.streams.add(b, s.tube) else { return }
+    let taken = s.rotor.add(b, f.wire, centrifuge.Link.of(f.link), f.time)
+    if taken.mended is .Waiting || taken.mended is .Refused(_) { return }
+    if s.rotor.tube.find(.Udp) is .Some(_) { return s.datagram(s.rotor.packet(b).to_vec()) }
+    let .Turn(t) = taken.fed else { return }
     if t.opened {
         s.talks[t.flow] = Talk.new()
-        let .Some(l) = s.tube.find(.Tcp) else { return }
-        s.talks[t.flow].ports[t.side] = std.bytes.load_u16_be(b, l.at)
-        s.talks[t.flow].ports[1 - t.side] = std.bytes.load_u16_be(b, l.at + 2)
+        let .Some(l) = s.rotor.tube.find(.Tcp) else { return }
+        let tcp = centrifuge.Tcp.of(l.of(s.rotor.packet(b))) catch {
+            centrifuge.Fault { .. } => return
+        }
+        let (source, target) = (tcp.source(), tcp.target())
+        s.talks[t.flow].ports[t.side] = source
+        s.talks[t.flow].ports[1 - t.side] = target
     }
     for side in 0..2 {
-        if s.streams.hole(t.flow, side) is .Some(_) {
+        if s.rotor.streams.hole(t.flow, side) is .Some(_) {
             s.say(t.flow, side, "hole", "")
             s.talks[t.flow].how[side] = .Other
-            s.streams.skip(t.flow, side)
+            s.rotor.streams.skip(t.flow, side)
         }
         // Each step uses bytes or changes the state, so this ends.
         while s.go_on(t.flow, side) {}
@@ -101,14 +91,14 @@ fn State.say(mut s: State, flow: u64, side: u64, name: str, value: str) {
 
 /// Takes one step with the bytes that are ready, and says whether there may be another.
 fn State.go_on(mut s: State, flow: u64, side: u64) -> bool {
-    let b = s.streams.ready(flow, side).to_vec()
+    let b = s.rotor.streams.ready(flow, side).to_vec()
     match s.talks[flow].how[side] {
         .TooFew => {
             let how = centrifuge.speech(b)
             s.talks[flow].how[side] = how
             !(how is .TooFew)
         }
-        .Other => { s.streams.consume(flow, side, b.len()); false }
+        .Other => { s.rotor.streams.consume(flow, side, b.len()); false }
         .Tls => s.tls(flow, side, b) catch {
             centrifuge.Fault { why, at } => s.give_up(flow, side, "$why $at")
         }
@@ -130,7 +120,7 @@ fn State.give_up(mut s: State, flow: u64, side: u64, why: str) -> bool {
 fn State.http(
     mut s: State, flow: u64, side: u64, b: [u8]
 ) -> bool fails { centrifuge.Fault } {
-    let ended = s.streams.ended(flow, side)
+    let ended = s.rotor.streams.ended(flow, side)
     let .Some(x) = s.talks[flow].http.next(side, b, ended)? else { return false }
     match x.part {
         .Head { from, to, unclear } => {
@@ -152,7 +142,7 @@ fn State.http(
         }
         .Other => { s.say(flow, side, "other", ""); s.talks[flow].how[side] = .TooFew }
     }
-    s.streams.consume(flow, side, x.used)
+    s.rotor.streams.consume(flow, side, x.used)
     true
 }
 

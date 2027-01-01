@@ -2,6 +2,7 @@
 /// 2 (RFC 2236) and 3 (RFC 3376).
 namespace centrifuge
 
+/// A message of IGMP, which says who wants to hear which groups.
 @derive(Copy)
 pub struct Igmp { priv raw: [u8] }
 
@@ -71,17 +72,18 @@ pub struct IgmpQuery {
     pub robustness: u8
     /// Seconds between queries.
     pub interval: u64
-    /// Addresses of 4 bytes each. The query is only about what they send.
-    pub sources: [u8]
+    /// The query is only about what these send, or about all if there are none.
+    pub sources: Ipv4s
 }
 
+/// Nothing if it isn't a query of version 3.
 pub fn Igmp.query(i: Igmp) -> Option<IgmpQuery> fails { Fault } {
     if i.raw[0] != IGMP_QUERY || i.raw.len() < IGMP_QUERY3_SIZE { return .None }
     let end = IGMP_QUERY3_SIZE + 4 * std.bytes.load_u16_be(i.raw, 10).to_u64()
     expect_bytes(i.raw, end)?
     .Some(IgmpQuery {
         quiet: i.raw[8] & 8 != 0, robustness: i.raw[8] & 7, interval: long_number(i.raw[9])
-        sources: i.raw[IGMP_QUERY3_SIZE..end]
+        sources: Ipv4s { raw: i.raw[IGMP_QUERY3_SIZE..end] }
     })
 }
 
@@ -91,17 +93,18 @@ pub fn Igmp.records(i: Igmp) -> IgmpRecords {
     IgmpRecords { raw: i.raw, left }
 }
 
+/// The groups, one after the other.
 @derive(Copy)
 pub struct IgmpRecords { priv raw: [u8], priv at: u64 = IGMP_SIZE, priv left: u16 }
 
+/// What a host wants to hear from a group.
 @derive(Copy)
 pub struct IgmpRecord {
     /// 1 and 2 are the state: only these sources, or all but them. 3 and 4 change to one of these.
     /// 5 and 6 allow more sources, or block some.
     pub kind: u8
     pub group: [u8]
-    /// Addresses of 4 bytes each.
-    pub sources: [u8]
+    pub sources: Ipv4s
     /// No use of this is known.
     pub extra: [u8]
 }
@@ -117,7 +120,7 @@ pub fn IgmpRecords.next(mut r: IgmpRecords) -> Option<IgmpRecord> fails { Fault 
     r.at = end
     r.left -= 1
     .Some(IgmpRecord {
-        kind: r.raw[at], group: r.raw[at + 4..sources], sources: r.raw[sources..extra]
-        extra: r.raw[extra..end]
+        kind: r.raw[at], group: r.raw[at + 4..sources]
+        sources: Ipv4s { raw: r.raw[sources..extra] }, extra: r.raw[extra..end]
     })
 }

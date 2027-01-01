@@ -1,0 +1,63 @@
+/// Lists of numbers and addresses in a packet: `list.at(i)` for every `i` below `list.len()`.
+///
+/// They are views, so nothing is copied. Whoever makes one has checked that its bytes are whole
+/// items. `raw` has all of these bytes.
+namespace centrifuge
+
+/// Numbers of 16 bits.
+@derive(Copy)
+pub struct U16s { pub raw: [u8] }
+
+/// How many there are.
+pub fn U16s.len(l: U16s) -> u64 { l.raw.len() / 2 }
+/// The number at `i`.
+pub fn U16s.at(l: U16s, i: u64) -> u16 requires i < l.len() { std.bytes.load_u16_be(l.raw, 2 * i) }
+
+/// Numbers of 32 bits.
+@derive(Copy)
+pub struct U32s { pub raw: [u8] }
+
+/// How many there are.
+pub fn U32s.len(l: U32s) -> u64 { l.raw.len() / 4 }
+/// The number at `i`.
+pub fn U32s.at(l: U32s, i: u64) -> u32 requires i < l.len() { std.bytes.load_u32_be(l.raw, 4 * i) }
+
+/// Pairs of numbers of 16 bits.
+@derive(Copy)
+pub struct U16Pairs { pub raw: [u8] }
+
+/// How many pairs there are.
+pub fn U16Pairs.len(l: U16Pairs) -> u64 { l.raw.len() / 4 }
+/// The pair at `i`.
+pub fn U16Pairs.at(l: U16Pairs, i: u64) -> (u16, u16) requires i < l.len() {
+    (std.bytes.load_u16_be(l.raw, 4 * i), std.bytes.load_u16_be(l.raw, 4 * i + 2))
+}
+
+/// Pairs of numbers of 32 bits.
+@derive(Copy)
+pub struct U32Pairs { pub raw: [u8] }
+
+/// How many pairs there are.
+pub fn U32Pairs.len(l: U32Pairs) -> u64 { l.raw.len() / 8 }
+/// The pair at `i`.
+pub fn U32Pairs.at(l: U32Pairs, i: u64) -> (u32, u32) requires i < l.len() {
+    (std.bytes.load_u32_be(l.raw, 8 * i), std.bytes.load_u32_be(l.raw, 8 * i + 4))
+}
+
+/// Addresses of IPv4.
+@derive(Copy)
+pub struct Ipv4s { pub raw: [u8] }
+
+/// How many there are.
+pub fn Ipv4s.len(l: Ipv4s) -> u64 { l.raw.len() / 4 }
+/// The 4 bytes of the address at `i`.
+pub fn Ipv4s.at(l: Ipv4s, i: u64) -> [u8] requires i < l.len() { l.raw[4 * i..4 * i + 4] }
+
+/// Addresses of IPv6.
+@derive(Copy)
+pub struct Ipv6s { pub raw: [u8] }
+
+/// How many there are.
+pub fn Ipv6s.len(l: Ipv6s) -> u64 { l.raw.len() / 16 }
+/// The 16 bytes of the address at `i`.
+pub fn Ipv6s.at(l: Ipv6s, i: u64) -> [u8] requires i < l.len() { l.raw[16 * i..16 * i + 16] }

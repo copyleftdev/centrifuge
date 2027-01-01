@@ -33,6 +33,7 @@ fn quic_name(b: [u8]) -> QuicName requires b.len() <= 20 {
     n
 }
 
+/// What was found next, and how far that is.
 @derive(Copy, Eq, std.Show)
 pub struct QuicStep {
     /// How many bytes of the datagram to take away before the next call. It can be 0.
@@ -40,6 +41,7 @@ pub struct QuicStep {
     pub part: QuicPart
 }
 
+/// What was found in a datagram.
 @derive(Copy, Eq, std.Show)
 pub enum QuicPart {
     /// A whole message of the handshake, of this kind. `Quic.message` has it until the next call.
@@ -79,6 +81,7 @@ pub fn Quic.message(q: Quic, side: u64) -> [u8] requires side < 2 {
     let h = q.hands.get_view(side)
     match h { .Some(x) => x.bytes[x.start..x.end], .None => [] }
 }
+/// What is in the packet that was opened last.
 pub fn Quic.frames(q: Quic) -> QuicFrames { QuicFrames.of(q.plain) }
 /// This side said different things in the same place, which hides one of them from an observer.
 pub fn Quic.conflict(q: Quic, side: u64) -> bool requires side < 2 { q.hands[side].conflict }

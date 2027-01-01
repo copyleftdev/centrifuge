@@ -124,7 +124,7 @@ test "TCP options: all that are known, and those with a wrong length" {
     assert o.next()? is .Some(.Times { value: 7, echo: 8 })
     assert o.next()? is .Some(.Nop)
     assert o.next()? is .Some(.Scale(7))
-    assert (o.next()? is .Some(.Selective(pairs)) && pairs.len() == 8)
+    assert (o.next()? is .Some(.Selective(pairs)) && pairs.len() == 1)
     assert o.next()? is .None
     assert o.next()? is .None
     let bad = centrifuge.Tcp.of(hex("0050 1234 00000001 00000002 6012 ffff 0000 0000

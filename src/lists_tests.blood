@@ -1,0 +1,27 @@
+/// Lists of numbers and addresses.
+namespace centrifuge.lists_tests
+
+const RAW: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+]
+
+test "lists: every item is where it should be" {
+    let a = centrifuge.U16s { raw: RAW }
+    assert a.len() == 16 && a.at(0) == 0x0001 && a.at(1) == 0x0203 && a.at(15) == 0x1e1f
+    let b = centrifuge.U32s { raw: RAW }
+    assert b.len() == 8 && b.at(0) == 0x0001_0203 && b.at(7) == 0x1c1d_1e1f
+    let c = centrifuge.U16Pairs { raw: RAW }
+    assert c.len() == 8 && c.at(1) == (0x0405, 0x0607) && c.at(7) == (0x1c1d, 0x1e1f)
+    let d = centrifuge.U32Pairs { raw: RAW }
+    assert d.len() == 4 && d.at(1) == (0x0809_0a0b, 0x0c0d_0e0f)
+    let e = centrifuge.Ipv4s { raw: RAW }
+    assert e.len() == 8 && e.at(1).eq([4, 5, 6, 7]) && e.at(7).eq([28, 29, 30, 31])
+    let f = centrifuge.Ipv6s { raw: RAW }
+    assert f.len() == 2 && f.at(1).eq(RAW[16..])
+}
+
+test "lists: an empty list has nothing" {
+    assert centrifuge.U16s { raw: [] }.len() == 0 && centrifuge.U32s { raw: [] }.len() == 0
+    assert centrifuge.Ipv4s { raw: [] }.len() == 0 && centrifuge.Ipv6s { raw: [] }.len() == 0
+}

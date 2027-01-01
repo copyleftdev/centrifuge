@@ -2,6 +2,7 @@
 /// and `walk` has all.
 namespace centrifuge
 
+/// A message of DHCP for IPv6 (RFC 8415).
 @derive(Copy)
 pub struct Dhcpv6 { priv raw: [u8] }
 
@@ -18,6 +19,7 @@ pub fn Dhcpv6.of(b: [u8]) -> Dhcpv6 fails { Fault } {
 /// 1 solicit, 2 advertise, 3 request, 4 confirm, 5 renew, 6 rebind, 7 reply, 8 release, 9 decline,
 /// 10 reconfigure, 11 information, and 12 and 13 for what relays send on and back.
 pub fn Dhcpv6.kind(d: Dhcpv6) -> u8 { d.raw[0] }
+/// A relay wrapped it. The message of the client or server is in an option.
 pub fn Dhcpv6.is_relayed(d: Dhcpv6) -> bool { d.raw[0] == 12 || d.raw[0] == 13 }
 
 fn Dhcpv6.fixed_size(d: Dhcpv6) -> u64 {
@@ -29,6 +31,7 @@ pub fn Dhcpv6.id(d: Dhcpv6) -> Option<u32> {
     if d.is_relayed() { .None } else { .Some(std.bytes.load_u24_be(d.raw, 1)) }
 }
 
+/// What a relay says about the message it passed on.
 @derive(Copy)
 pub struct Dhcpv6Relay {
     /// How many relays there were before.
@@ -39,6 +42,7 @@ pub struct Dhcpv6Relay {
     pub peer: [u8]
 }
 
+/// Nothing if it comes from a client or server itself.
 pub fn Dhcpv6.relay(d: Dhcpv6) -> Option<Dhcpv6Relay> {
     if !d.is_relayed() { return .None }
     .Some(Dhcpv6Relay { hops: d.raw[1], link: d.raw[2..18], peer: d.raw[18..34] })
@@ -48,9 +52,11 @@ pub fn Dhcpv6.options(d: Dhcpv6) -> Dhcpv6Options {
     Dhcpv6Options { raw: d.raw[d.fixed_size()..] }
 }
 
+/// The options one after the other, without those that are inside of them.
 @derive(Copy)
 pub struct Dhcpv6Options { priv raw: [u8], priv at: u64 = 0 }
 
+/// `read` says what it means.
 @derive(Copy)
 pub struct Dhcpv6Option { pub kind: u16, pub data: [u8] }
 
@@ -75,6 +81,7 @@ pub struct Dhcpv6Walk {
     priv level: u64 = 0
 }
 
+/// An option, and how deep inside of others it is.
 @derive(Copy)
 pub struct Dhcpv6Step {
     /// 0 for the options of the message itself.
@@ -82,6 +89,7 @@ pub struct Dhcpv6Step {
     pub option: Dhcpv6Option
 }
 
+/// Goes through all options, and into those that have options inside.
 pub fn Dhcpv6.walk(d: Dhcpv6) -> Dhcpv6Walk {
     Dhcpv6Walk { raw: d.raw, at: d.fixed_size(), ends: [d.raw.len(); 12] }
 }
@@ -124,6 +132,7 @@ priv fn inner_size(kind: u16, data: [u8]) -> Option<u64> {
     }
 }
 
+/// What an option says.
 @derive(Copy)
 pub enum Dhcpv6Data {
     Client(Duid)
@@ -134,8 +143,8 @@ pub enum Dhcpv6Data {
     Temporary { id: u32, options: Dhcpv6Options }
     Address { address: [u8], preferred: u32, valid: u32, options: Dhcpv6Options }
     Prefix { bits: u8, prefix: [u8], preferred: u32, valid: u32, options: Dhcpv6Options }
-    /// The kinds of options that the client wants, 2 bytes each.
-    Wanted([u8])
+    /// The kinds of options that the client wants.
+    Wanted(U16s)
     Preference(u8)
     /// For how long the client has tried, in hundredths of a second.
     Elapsed(u16)
@@ -143,8 +152,7 @@ pub enum Dhcpv6Data {
     Relayed(Dhcpv6)
     /// 0 is good.
     Status { code: u16, text: [u8] }
-    /// 16 bytes each.
-    Addresses([u8])
+    Addresses(Ipv6s)
     Names(DhcpNames)
     /// The name that the client wants to have. It may be only the start of one.
     ClientName { flags: u8, name: [u8] }
@@ -163,11 +171,11 @@ pub fn Dhcpv6Option.read(o: Dhcpv6Option) -> Dhcpv6Data fails { Fault } {
         1 => .Client(Duid.of(b)?)
         2 => .Server(Duid.of(b)?)
         3 | 4 | 5 | 25 | 26 => lease(o.kind, b)?
-        6 => { if b.len() > 0 { groups(b, 2)? }; .Wanted(b) }
+        6 => { if b.len() > 0 { groups(b, 2)? }; .Wanted(U16s { raw: b }) }
         7 => { sized_as(b, 1)?; .Preference(b[0]) }
         8 => { sized_as(b, 2)?; .Elapsed(std.bytes.load_u16_be(b, 0)) }
         9 => .Relayed(Dhcpv6.of(b)?)
-        12 => { sized_as(b, 16)?; .Addresses(b) }
+        12 => { sized_as(b, 16)?; .Addresses(Ipv6s { raw: b }) }
         13 => {
             expect_bytes(b, 2)?
             .Status { code: std.bytes.load_u16_be(b, 0), text: b[2..] }
@@ -179,7 +187,7 @@ pub fn Dhcpv6Option.read(o: Dhcpv6Option) -> Dhcpv6Data fails { Fault } {
                 enterprise: std.bytes.load_u32_be(b, 0), options: Dhcpv6Options { raw: b[4..] }
             }
         }
-        22 | 23 | 27 | 28 | 31 | 88 => { groups(b, 16)?; .Addresses(b) }
+        22 | 23 | 27 | 28 | 31 | 88 => { groups(b, 16)?; .Addresses(Ipv6s { raw: b }) }
         21 | 24 | 29 | 30 | 64 => .Names(DhcpNames { raw: b })
         32 | 82 | 83 => { sized_as(b, 4)?; .Time(std.bytes.load_u32_be(b, 0)) }
         39 => { expect_bytes(b, 1)?; .ClientName { flags: b[0], name: b[1..] } }
@@ -217,6 +225,7 @@ priv fn lease(kind: u16, b: [u8]) -> Dhcpv6Data fails { Fault } {
 @derive(Copy)
 pub struct Duid { pub raw: [u8] }
 
+/// What a DUID is made from (RFC 8415, 11).
 @derive(Copy)
 pub enum DuidKind {
     /// Made from an address of hardware, and maybe the time, in seconds since 2000.
@@ -233,6 +242,7 @@ pub fn Duid.of(b: [u8]) -> Duid fails { Fault } {
     Duid { raw: b }
 }
 
+/// How it was made. Don't rely on that to know a client again: compare `raw`.
 pub fn Duid.read(d: Duid) -> DuidKind fails { Fault } {
     let b = d.raw
     match std.bytes.load_u16_be(b, 0) {

@@ -19,21 +19,21 @@ fn show_igmp(
         put_flag(mut out, "igmp.s", q.quiet)
         put(mut out, "igmp.qrv", q.robustness.to_u64())
         put(mut out, "igmp.qqic", q.interval)
-        put(mut out, "igmp.num_src", q.sources.len() / 4)
+        put(mut out, "igmp.num_src", q.sources.len())
         put_sources(mut out, q.sources)
     }
     let records = g.records()
     while records.next()? is .Some(r) {
         put(mut out, "igmp.record_type", r.kind.to_u64())
         put(mut out, "igmp.aux_data_len", r.extra.len() / 4)
-        put(mut out, "igmp.num_src", r.sources.len() / 4)
+        put(mut out, "igmp.num_src", r.sources.len())
         put_ip(mut out, "igmp.maddr", r.group)
         put_sources(mut out, r.sources)
     }
 }
 
-fn put_sources(mut out: std.bytes.Bytes, all: [u8]) {
-    for i in 0..all.len() / 4 { put_ip(mut out, "igmp.saddr", all[4 * i..4 * i + 4]) }
+fn put_sources(mut out: std.bytes.Bytes, all: centrifuge.Ipv4s) {
+    for i in 0..all.len() { put_ip(mut out, "igmp.saddr", all.at(i)) }
 }
 
 fn show_sctp(
@@ -63,17 +63,15 @@ fn show_chunk(
         .Sack(s) => {
             put(mut out, "sctp.sack_cumulative_tsn_ack_raw", s.number.to_u64())
             put(mut out, "sctp.sack_a_rwnd", s.window.to_u64())
-            put(mut out, "sctp.sack_number_of_gap_blocks", s.blocks.len() / 4)
-            put(mut out, "sctp.sack_number_of_duplicated_tsns", s.twice.len() / 4)
-            for i in 0..s.blocks.len() / 4 {
-                let from = std.bytes.load_u16_be(s.blocks, 4 * i)
+            put(mut out, "sctp.sack_number_of_gap_blocks", s.blocks.len())
+            put(mut out, "sctp.sack_number_of_duplicated_tsns", s.twice.len())
+            for i in 0..s.blocks.len() {
+                let (from, to) = s.blocks.at(i)
                 put(mut out, "sctp.sack_gap_block_start", from.to_u64())
-                let to = std.bytes.load_u16_be(s.blocks, 4 * i + 2)
                 put(mut out, "sctp.sack_gap_block_end", to.to_u64())
             }
-            for i in 0..s.twice.len() / 4 {
-                let n = std.bytes.load_u32_be(s.twice, 4 * i)
-                put(mut out, "sctp.sack_duplicate_tsn", n.to_u64())
+            for i in 0..s.twice.len() {
+                put(mut out, "sctp.sack_duplicate_tsn", s.twice.at(i).to_u64())
             }
         }
         .Heartbeat(p) | .HeartbeatAck(p) | .Streams(p) => show_parameters(mut out, p)?
@@ -114,20 +112,18 @@ fn show_newer_chunk(
         }
         .Forward { number, long: false, streams } => {
             put(mut out, "sctp.forward_tsn_tsn", number.to_u64())
-            for i in 0..streams.len() / 4 {
-                let stream = std.bytes.load_u16_be(streams, 4 * i)
-                put(mut out, "sctp.forward_tsn_sid", stream.to_u64())
-                let message = std.bytes.load_u16_be(streams, 4 * i + 2)
-                put(mut out, "sctp.forward_tsn_ssn", message.to_u64())
+            for i in 0..streams.len() {
+                let x = streams.at(i)
+                put(mut out, "sctp.forward_tsn_sid", x.stream.to_u64())
+                put(mut out, "sctp.forward_tsn_ssn", x.message.to_u64())
             }
         }
         .Forward { number, streams, .. } => {
             put(mut out, "sctp.i_forward_tsn_tsn", number.to_u64())
-            for i in 0..streams.len() / 8 {
-                let stream = std.bytes.load_u16_be(streams, 8 * i)
-                put(mut out, "sctp.i_forward_tsn_sid", stream.to_u64())
-                let message = std.bytes.load_u32_be(streams, 8 * i + 4)
-                put(mut out, "sctp.forward_tsn_mid", message.to_u64())
+            for i in 0..streams.len() {
+                let x = streams.at(i)
+                put(mut out, "sctp.i_forward_tsn_sid", x.stream.to_u64())
+                put(mut out, "sctp.forward_tsn_mid", x.message.to_u64())
             }
         }
         _ => {}

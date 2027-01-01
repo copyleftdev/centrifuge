@@ -40,8 +40,8 @@ fn show_dhcp_option(
             _ => {}
         }
         .Addresses(b) => {
-            for i in 0..b.len() / 4 {
-                let a = b[4 * i..4 * i + 4]
+            for i in 0..b.len() {
+                let a = b.at(i)
                 match kind {
                     3 => put_ip(mut out, "dhcp.option.router", a)
                     6 => put_ip(mut out, "dhcp.option.domain_name_server", a)
@@ -87,9 +87,9 @@ fn show_dhcp_option(
             }
         }
         .Pairs(b) => if kind == 33 {
-            for i in 0..b.len() / 8 {
-                put_ip(mut out, "dhcp.option.static_route.ip", b[8 * i..8 * i + 4])
-                put_ip(mut out, "dhcp.option.static_route.router", b[8 * i + 4..8 * i + 8])
+            for i in 0..b.len() / 2 {
+                put_ip(mut out, "dhcp.option.static_route.ip", b.at(2 * i))
+                put_ip(mut out, "dhcp.option.static_route.router", b.at(2 * i + 1))
             }
         }
         .Routes(r) => { let all = r; while all.next()? is .Some(_) {} }
@@ -149,9 +149,8 @@ fn show_dhcpv6_option(
             put(mut out, "dhcpv6.iaprefix.pref_len", bits.to_u64())
             put_ip(mut out, "dhcpv6.iaprefix.pref_addr", prefix)
         }
-        .Wanted(b) => for i in 0..b.len() / 2 {
-            let code = std.bytes.load_u16_be(b, 2 * i)
-            put(mut out, "dhcpv6.requested_option_code", code.to_u64())
+        .Wanted(b) => for i in 0..b.len() {
+            put(mut out, "dhcpv6.requested_option_code", b.at(i).to_u64())
         }
         .Preference(n) => put(mut out, "dhcpv6.option_preference", n.to_u64())
         // Here it is in milliseconds.
@@ -161,9 +160,7 @@ fn show_dhcpv6_option(
             if text.len() > 0 { put_text(mut out, "dhcpv6.status_msg", text) }
         }
         .Addresses(b) => if kind == 23 {
-            for i in 0..b.len() / 16 {
-                put_ip(mut out, "dhcpv6.dns_server", b[16 * i..16 * i + 16])
-            }
+            for i in 0..b.len() { put_ip(mut out, "dhcpv6.dns_server", b.at(i)) }
         }
         .Names(n) => {
             let all = n

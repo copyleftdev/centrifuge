@@ -45,6 +45,7 @@ pub fn Hpack.new(limit: u64 = 65_536) -> Hpack requires limit >= 4_096 && limit 
 /// The size of the table now, as the RFC counts it.
 pub fn Hpack.table_size(h: Hpack) -> u64 { h.size }
 
+/// A field of a message in HTTP/2.
 @derive(Copy)
 pub struct HpackField {
     /// Starts with a colon if it isn't a field but says what the message is for.
@@ -54,6 +55,7 @@ pub struct HpackField {
     pub secret: bool
 }
 
+/// If it has this name, which has to be in small letters, as all are in HTTP/2.
 pub fn HpackField.is(f: HpackField, name: str) -> bool {
     if f.name.len() != name.len() { return false }
     for i in 0..name.len() { if f.name[i] != name.byte(i) { return false } }

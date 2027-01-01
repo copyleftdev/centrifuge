@@ -400,7 +400,7 @@ fn read_all(
 }
 
 fn read_data(
-    d: centrifuge.Dns, r: centrifuge.Record, mut n: Tally
+    d: centrifuge.Dns, r: centrifuge.DnsRecord, mut n: Tally
 ) fails { centrifuge.Fault } {
     if r.section is .Question { return }
     match d.data(r)? {

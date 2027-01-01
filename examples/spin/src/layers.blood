@@ -128,7 +128,7 @@ fn show_ipv6(mut out: std.bytes.Bytes, p: centrifuge.Ipv6) {
     put(mut out, "ipv6.tclass.ecn", p.congestion().to_u64())
     put_hex(mut out, "ipv6.flow", p.flow().to_u64(), 6)
     put(mut out, "ipv6.plen", p.length().to_u64())
-    put(mut out, "ipv6.nxt", p.next().to_u64())
+    put(mut out, "ipv6.nxt", p.follows().to_u64())
     put(mut out, "ipv6.hlim", p.hops().to_u64())
     put_ip(mut out, "ipv6.src", p.source())
     put_ip(mut out, "ipv6.dst", p.target())
@@ -139,12 +139,12 @@ fn show_between(
 ) fails { centrifuge.Fault } {
     match kind {
         .Routing => {
-            let r = centrifuge.Routing.of(b)?
+            let r = centrifuge.Ipv6Routing.of(b)?
             put(mut out, "ipv6.routing.type", r.kind().to_u64())
             put(mut out, "ipv6.routing.segleft", r.left().to_u64())
         }
         .Fragment => {
-            let f = centrifuge.Fragment.of(b)?
+            let f = centrifuge.Ipv6Fragment.of(b)?
             put(mut out, "ipv6.fraghdr.offset", f.offset())
             put_flag(mut out, "ipv6.fraghdr.more", f.more())
             put_hex(mut out, "ipv6.fraghdr.ident", f.id().to_u64(), 8)
@@ -190,10 +190,9 @@ fn show_tcp(
                 put(mut out, "tcp.options.timestamp.tsval", value.to_u64())
                 put(mut out, "tcp.options.timestamp.tsecr", echo.to_u64())
             }
-            .Selective(pairs) => for i in 0..pairs.len() / 8 {
-                let from = std.bytes.load_u32_be(pairs, 8 * i)
+            .Selective(pairs) => for i in 0..pairs.len() {
+                let (from, to) = pairs.at(i)
                 put(mut out, "tcp.options.sack_le", from.to_u64())
-                let to = std.bytes.load_u32_be(pairs, 8 * i + 4)
                 put(mut out, "tcp.options.sack_re", to.to_u64())
             }
             _ => {}

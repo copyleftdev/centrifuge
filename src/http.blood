@@ -26,6 +26,7 @@ pub fn HttpHead.of(b: [u8]) -> HttpHead fails { Fault } {
     if answers { status_line(b, end, next)? } else { request_line(b, end, next)? }
 }
 
+/// If not, it is a response.
 pub fn HttpHead.is_request(h: HttpHead) -> bool { h.asks }
 /// Empty in a response.
 pub fn HttpHead.method(h: HttpHead) -> [u8] { if h.asks { h.raw[..h.first] } else { h.raw[..0] } }
@@ -110,6 +111,7 @@ priv fn is_token(c: u8) -> bool {
 @derive(Copy)
 pub struct HttpFields { priv raw: [u8], priv at: u64 = 0 }
 
+/// A field of a head, or after the chunks.
 @derive(Copy)
 pub struct HttpField {
     pub name: [u8]
@@ -122,6 +124,7 @@ pub struct HttpField {
 /// Reads fields up to an empty line, as in `HttpPart.Fields`.
 pub fn HttpFields.of(b: [u8]) -> HttpFields { HttpFields { raw: b } }
 
+/// If it has this name, in any case of letters.
 pub fn HttpField.is(f: HttpField, name: str) -> bool {
     f.name.len() == name.len() && std.bytes.eq_ignore_ascii_case(f.name, 0, f.name.len(), name)
 }

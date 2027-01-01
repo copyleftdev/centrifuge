@@ -50,25 +50,25 @@ priv fn fixed(d: Dns, mut t: Taker, size: u64) -> [u8] fails { Fault } {
 }
 
 /// Reads what a record says. It fails if the type doesn't allow these bytes, or some are left over.
-pub fn Dns.data(d: Dns, r: Record) -> Data fails { Fault } {
+pub fn Dns.data(d: Dns, r: DnsRecord) -> DnsData fails { Fault } {
     let t = Taker { d, at: r.at, end: r.end }
     // Updates (RFC 2136) use records without data, which then say nothing of their type.
     if r.at == r.end && r.kind != 41 { return .Other(d.raw[r.at..r.end]) }
-    let data: Data = match r.kind {
+    let data: DnsData = match r.kind {
         1 => .Address(fixed(d, mut t, 4)?)
         28 => .Address(fixed(d, mut t, 16)?)
         2 | 5 | 12 | 39 => .Name(t.name()?)
         15 => .Mail { preference: t.u16()?, server: t.name()? }
-        16 | 99 => .Text(Texts { raw: d.view(t.rest()) })
+        16 | 99 => .Text(DnsTexts { raw: d.view(t.rest()) })
         33 => .Server {
             priority: t.u16()?, weight: t.u16()?, port: t.u16()?, target: t.name()?
         }
         41 => .Extended(Edns {
             size: r.class, code: (r.life >> 24).to_u8(), version: (r.life >> 16).to_u8()
-            flags: r.life.to_u16(), options: Pairs { raw: d.view(t.rest()) }
+            flags: r.life.to_u16(), options: DnsPairs { raw: d.view(t.rest()) }
         })
         64 | 65 => .Service {
-            priority: t.u16()?, target: t.name()?, parameters: Pairs { raw: d.view(t.rest()) }
+            priority: t.u16()?, target: t.name()?, parameters: DnsPairs { raw: d.view(t.rest()) }
         }
         44 => .Fingerprint { algorithm: t.u8()?, hash: t.u8()?, print: d.view(t.rest()) }
         52 | 53 => .Certificate {
@@ -84,7 +84,7 @@ pub fn Dns.data(d: Dns, r: Record) -> Data fails { Fault } {
     data
 }
 
-priv fn long(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
+priv fn long(d: Dns, mut t: Taker, kind: u16) -> DnsData fails { Fault } {
     if kind == 6 {
         return .Authority {
             primary: t.name()?, mailbox: t.name()?, serial: t.u32()?, refresh: t.u32()?
@@ -98,7 +98,7 @@ priv fn long(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
 }
 
 /// The records of DNSSEC (RFC 4034 and 5155).
-priv fn secure(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
+priv fn secure(d: Dns, mut t: Taker, kind: u16) -> DnsData fails { Fault } {
     match kind {
         43 | 59 => .Signer {
             tag: t.u16()?, algorithm: t.u8()?, digest: t.u8()?, hash: d.view(t.rest())
@@ -111,11 +111,11 @@ priv fn secure(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
             expires: t.u32()?, starts: t.u32()?, tag: t.u16()?, signer: t.name()?
             signature: d.view(t.rest())
         }
-        47 => .NextName { next: t.name()?, kinds: Kinds { raw: d.view(t.rest()) } }
+        47 => .NextName { next: t.name()?, kinds: DnsKinds { raw: d.view(t.rest()) } }
         _ => .NextHash {
             hash: t.u8()?, flags: t.u8()?, rounds: t.u16()?, salt: d.view(t.text()?)
             next: d.view(t.text()?)
-            kinds: Kinds { raw: d.view(t.rest()) }
+            kinds: DnsKinds { raw: d.view(t.rest()) }
         }
     }
 }

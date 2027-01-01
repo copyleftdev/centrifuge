@@ -4,6 +4,7 @@ namespace centrifuge
 /// More layers than this are never sent for a good reason.
 pub const LAYERS_MAX: u64 = 24
 
+/// What a layer is.
 @derive(Copy, Eq, std.Show)
 pub enum Kind {
     Null
@@ -79,12 +80,15 @@ pub struct Tube {
     priv rows: [Row; 24] = [Row {}; 24]
     priv count: u64 = 0
     priv stop: Stop = .End
+    /// How long the frame is. Bytes of another length can't be the ones that the layers are of.
+    priv size: u64 = 0
     /// The virtual network that the whole frame was in, if it came out of fragments.
     priv around: Option<u32> = .None
 }
 
 pub fn Tube.new() -> Tube { Tube {} }
 pub fn Tube.len(t: Tube) -> u64 { t.count }
+/// Why there are no more layers.
 pub fn Tube.stop(t: Tube) -> Stop { t.stop }
 
 /// The layer at `i`, from the outside in.
@@ -108,9 +112,10 @@ pub fn Tube.innermost(t: Tube, kind: Kind) -> Option<Layer> {
     .None
 }
 
-/// The bytes of a layer, header and all.
+/// The bytes of a layer, header and all. `frame` must be the bytes that the layer was found in.
+/// After `Fragments.spin` that is `Fragments.packet`, and `Rotor.packet` always has the right ones.
 pub fn Layer.of(l: Layer, frame: [u8]) -> [u8] { frame[l.at..l.end] }
-/// The bytes that a layer carries.
+/// The bytes that a layer carries. `frame` is as in `Layer.of`.
 pub fn Layer.payload(l: Layer, frame: [u8]) -> [u8] { frame[l.body..l.end] }
 
 /// What comes after a layer, small enough for one register. `number` belongs to `Unknown`.
@@ -145,6 +150,7 @@ pub fn spin(
     frame: [u8], wire: u64, link: Link, mut tube: Tube
 ) requires frame.len() <= 0xffff_ffff {
     tube.count = 0
+    tube.size = frame.len()
     tube.around = .None
     let next = outermost(frame, link)
     let at: u64 = 0
@@ -337,7 +343,7 @@ priv fn step_ip(b: [u8], mut l: Layer) -> Next fails { Fault } {
         l.body += IPV6_SIZE
         // Without a length it goes on to the end of what is around it.
         if p.length() != 0 { l.limit(IPV6_SIZE + p.length().to_u64()) }
-        return by_protocol(p.next())
+        return by_protocol(p.follows())
     }
     let p = Ipv4.of(b)?
     l.body += p.size()
@@ -370,10 +376,10 @@ priv fn step_between(b: [u8], mut l: Layer) -> Next fails { Fault } {
             (o.size(), o.follows())
         }
         .Destination => { let o = Ipv6Options.of(b)?; (o.size(), o.follows()) }
-        .Routing => { let r = Routing.of(b)?; (r.size(), r.follows()) }
+        .Routing => { let r = Ipv6Routing.of(b)?; (r.size(), r.follows()) }
         .Auth => { let a = Auth.of(b)?; (a.size(), a.follows()) }
         _ => {
-            let f = Fragment.of(b)?
+            let f = Ipv6Fragment.of(b)?
             if f.offset() != 0 { l.body += FRAGMENT_SIZE; return halt(.Fragment) }
             if f.more() { l.cut = true }
             (FRAGMENT_SIZE, f.follows())

@@ -1,6 +1,7 @@
 /// NTP, which sets clocks (RFC 5905, and RFC 1305 before it).
 namespace centrifuge
 
+/// A message of the Network Time Protocol (RFC 5905).
 @derive(Copy)
 pub struct Ntp { priv raw: [u8] }
 
@@ -23,8 +24,10 @@ fn Ntp.fixed_size(n: Ntp) -> u64 {
 /// 1 and 2 are equals, 3 is a client, 4 a server, and 5 tells everybody. Only those have a `time`.
 /// 6 and 7 are for managing a server.
 pub fn Ntp.mode(n: Ntp) -> u8 { n.raw[0] & 7 }
+/// 3 and 4 are in use.
 pub fn Ntp.version(n: Ntp) -> u8 { (n.raw[0] >> 3) & 7 }
 
+/// What a client or a server says about the time.
 @derive(Copy)
 pub struct NtpTime {
     /// The last minute of the day has 61 seconds if it is 1, and 59 if it is 2. With 3, the clock
@@ -52,6 +55,7 @@ pub struct NtpTime {
     priv new: bool
 }
 
+/// Nothing if it is a message for managing the server, which has mode 6 or 7.
 pub fn Ntp.time(n: Ntp) -> Option<NtpTime> {
     if n.mode() >= 6 { return .None }
     let b = n.raw
@@ -89,6 +93,7 @@ pub struct NtpExtensions { priv raw: [u8], priv at: u64 = 0, priv new: bool }
 @derive(Copy)
 pub struct NtpExtension { pub kind: u16, pub data: [u8] }
 
+/// Shows who sent the message, for those who have the key.
 @derive(Copy)
 pub struct NtpProof {
     pub key: u32
@@ -148,6 +153,7 @@ pub struct NtpControl {
     pub rest: [u8]
 }
 
+/// Nothing if the mode isn't 6.
 pub fn Ntp.control(n: Ntp) -> Option<NtpControl> fails { Fault } {
     if n.mode() != 6 { return .None }
     let b = n.raw
@@ -180,6 +186,7 @@ pub struct NtpPrivate {
     pub data: [u8]
 }
 
+/// Nothing if the mode isn't 7. Only the program `ntpd` uses it.
 pub fn Ntp.private(n: Ntp) -> Option<NtpPrivate> {
     if n.mode() != 7 { return .None }
     let b = n.raw

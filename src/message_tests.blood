@@ -35,7 +35,7 @@ test "IGMP: the version is in the kind, the time, and the length" {
     assert g.version() == .Some(3) && g.wait() == .Some(416)
     let .Some(q) = g.query()? else { assert false; return }
     assert q.quiet && q.robustness == 2 && q.interval == 31_744
-    assert q.sources.eq([10, 0, 0, 7])
+    assert q.sources.raw.eq([10, 0, 0, 7])
     assert (try centrifuge.Igmp.of([0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0])) is .Err(_)
     let few = centrifuge.Igmp.of([0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0])?
     assert (try few.query()) is .Err(f) && f.why is .Short
@@ -48,7 +48,7 @@ test "IGMP: a report has as many records as it says" {
     ]
     let all = centrifuge.Igmp.of(b)?.records()
     let .Some(x) = all.next()? else { assert false; return }
-    assert x.kind == 4 && x.group.eq([239, 0, 0, 1]) && x.sources.eq([10, 0, 0, 7])
+    assert x.kind == 4 && x.group.eq([239, 0, 0, 1]) && x.sources.raw.eq([10, 0, 0, 7])
     assert x.extra.eq([1, 2, 3, 4])
     let .Some(y) = all.next()? else { assert false; return }
     assert y.kind == 3 && y.group.eq([239, 0, 0, 2]) && y.sources.len() == 0
@@ -172,15 +172,21 @@ test "SCTP: what arrived, and what was given up" {
     ])
     let c6 = chunks(b)?
     let .Sack(s) = body(mut c6)? else { assert false; return }
-    assert s.number == 1 && s.window == 2 && s.blocks.eq([0, 3, 0, 4])
-    assert s.twice.eq([0, 0, 0, 9])
+    assert s.number == 1 && s.window == 2 && s.blocks.raw.eq([0, 3, 0, 4])
+    assert s.twice.raw.eq([0, 0, 0, 9])
     b[27] = 2
     let c7 = chunks(b)?
     assert (try body(mut c7)) is .Err(_)
     let given = sctp([192, 0, 0, 12, 0, 0, 0, 7, 0, 1, 0, 2])
     let c8 = chunks(given)?
     let .Forward { number: 7, long: false, streams } = body(mut c8)? else { assert false; return }
-    assert streams.eq([0, 1, 0, 2])
+    let skip = centrifuge.SctpSkip { stream: 1, message: 2, unordered: false }
+    assert streams.len() == 1 && streams.at(0) == skip
+    let wide = sctp([194, 0, 0, 24, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 2, 0, 3, 0, 1, 0, 1, 0, 4])
+    let c10 = chunks(wide)?
+    let .Forward { long: true, streams: more, .. } = body(mut c10)? else { assert false; return }
+    let last = centrifuge.SctpSkip { stream: 3, message: 0x1_0004, unordered: true }
+    assert more.len() == 2 && more.at(0) == skip && more.at(1) == last
     given[12] = 194
     let c9 = chunks(given)?
     assert (try body(mut c9)) is .Err(_)

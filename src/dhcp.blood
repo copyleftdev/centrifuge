@@ -1,6 +1,7 @@
 /// DHCP for IPv4 (RFC 2131 and 2132), and BOOTP (RFC 951), from which it came.
 namespace centrifuge
 
+/// A message of DHCP for IPv4, or of BOOTP (RFC 2131).
 @derive(Copy)
 pub struct Dhcp { priv raw: [u8] }
 
@@ -15,11 +16,17 @@ pub fn Dhcp.of(b: [u8]) -> Dhcp fails { Fault } { expect_bytes(b, DHCP_SIZE)?; D
 
 /// 1 is from a client, and 2 from a server. `DhcpData.Message` says more.
 pub fn Dhcp.operation(d: Dhcp) -> u8 { d.raw[0] }
+/// The type of the client's device, as ARP numbers them. 1 is Ethernet.
 pub fn Dhcp.hardware_kind(d: Dhcp) -> u8 { d.raw[1] }
+/// As sent, so it may be more than there is room for.
 pub fn Dhcp.hardware_length(d: Dhcp) -> u8 { d.raw[2] }
+/// How many relays it went through.
 pub fn Dhcp.hops(d: Dhcp) -> u8 { d.raw[3] }
+/// The client chooses it, and the answers have the same.
 pub fn Dhcp.id(d: Dhcp) -> u32 { std.bytes.load_u32_be(d.raw, 4) }
+/// For how long the client has tried.
 pub fn Dhcp.seconds(d: Dhcp) -> u16 { std.bytes.load_u16_be(d.raw, 8) }
+/// All 16 bits. Only the highest has a meaning, which is `broadcast`.
 pub fn Dhcp.flags(d: Dhcp) -> u16 { std.bytes.load_u16_be(d.raw, 10) }
 /// The client can't get answers to its own address yet.
 pub fn Dhcp.broadcast(d: Dhcp) -> bool { d.flags() >= 0x8000 }
@@ -29,6 +36,7 @@ pub fn Dhcp.client(d: Dhcp) -> [u8] { d.raw[12..16] }
 pub fn Dhcp.yours(d: Dhcp) -> [u8] { d.raw[16..20] }
 /// Where to start from next.
 pub fn Dhcp.server(d: Dhcp) -> [u8] { d.raw[20..24] }
+/// The address of the first relay, or zeros.
 pub fn Dhcp.relay(d: Dhcp) -> [u8] { d.raw[24..28] }
 /// There is only room for 16 bytes, whatever the length says.
 pub fn Dhcp.hardware(d: Dhcp) -> [u8] {
@@ -40,6 +48,7 @@ pub fn Dhcp.server_name(d: Dhcp) -> [u8] {
     if d.borrowed() & 2 != 0 { return d.raw[..0] }
     until_zero(d.raw[DHCP_SERVER_AT..DHCP_FILE_AT])
 }
+/// The file to start from. Empty if the field has options in place of the name.
 pub fn Dhcp.file(d: Dhcp) -> [u8] {
     if d.borrowed() & 1 != 0 { return d.raw[..0] }
     until_zero(d.raw[DHCP_FILE_AT..DHCP_SIZE])
@@ -134,13 +143,13 @@ pub fn Dhcp.option(d: Dhcp, kind: u8) -> Option<[u8]> fails { Fault } {
     if found is .Some(f) { .Some(d.raw[f.0..f.1]) } else { .None }
 }
 
+/// What an option says.
 @derive(Copy)
 pub enum DhcpData {
     /// 1 discover, 2 offer, 3 request, 4 decline, 5 yes, 6 no, 7 release, 8 inform.
     Message(u8)
     Address([u8])
-    /// 4 bytes each.
-    Addresses([u8])
+    Addresses(Ipv4s)
     /// In seconds. The highest number means forever.
     Time(u32)
     /// Seconds east of UTC.
@@ -149,15 +158,15 @@ pub enum DhcpData {
     Flag(bool)
     /// Without zeros at its end, which some add (RFC 2132, 2).
     Text([u8])
-    /// The kinds of options that the client wants.
+    /// The kinds of options that the client wants, one byte each.
     Wanted([u8])
     /// Of hardware if the kind isn't 0 or 255, and that is the address.
     ClientId { kind: u8, id: [u8] }
     /// What a relay adds, which are options with their own kinds.
     Relay(DhcpParts)
     Routes(DhcpRoutes)
-    /// Pairs of an address and a router, or of an address and a mask.
-    Pairs([u8])
+    /// An address and then its router, or an address and then its mask, and so on.
+    Pairs(Ipv4s)
     Other
 }
 
@@ -168,11 +177,14 @@ pub fn DhcpOption.read(o: DhcpOption) -> DhcpData fails { Fault } {
         1 | 16 | 28 | 32 | 50 | 54 | 118 => { sized_as(b, 4)?; .Address(b) }
         3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 41 | 42 | 44 | 45 | 48 | 49 | 65 => {
             groups(b, 4)?
-            .Addresses(b)
+            .Addresses(Ipv4s { raw: b })
         }
-        69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 150 => { groups(b, 4)?; .Addresses(b) }
+        69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 150 => {
+            groups(b, 4)?
+            .Addresses(Ipv4s { raw: b })
+        }
         // Having no home agent is allowed.
-        68 => { if b.len() > 0 { groups(b, 4)? }; .Addresses(b) }
+        68 => { if b.len() > 0 { groups(b, 4)? }; .Addresses(Ipv4s { raw: b }) }
         24 | 35 | 38 | 51 | 58 | 59 | 91 | 108 => {
             sized_as(b, 4)?
             .Time(std.bytes.load_u32_be(b, 0))
@@ -188,7 +200,7 @@ pub fn DhcpOption.read(o: DhcpOption) -> DhcpData fails { Fault } {
         12 | 14 | 15 | 17 | 18 | 40 | 47 | 56 | 60 | 64 | 66 | 67 | 114 | 161 | 252 => {
             .Text(trimmed(b))
         }
-        21 | 33 => { groups(b, 8)?; .Pairs(b) }
+        21 | 33 => { groups(b, 8)?; .Pairs(Ipv4s { raw: b }) }
         53 => { sized_as(b, 1)?; .Message(b[0]) }
         55 => { groups(b, 1)?; .Wanted(b) }
         61 => { expect_bytes(b, 2)?; .ClientId { kind: b[0], id: b[1..] } }
@@ -230,6 +242,7 @@ pub fn DhcpParts.next(mut p: DhcpParts) -> Option<DhcpOption> fails { Fault } {
 @derive(Copy)
 pub struct DhcpRoutes { priv raw: [u8], priv at: u64 = 0 }
 
+/// Packets for `network` go to `router`.
 @derive(Copy)
 pub struct DhcpRoute {
     /// How many bits of the address are of the network.

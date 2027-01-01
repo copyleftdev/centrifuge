@@ -5,6 +5,7 @@
 /// rule can tell what a given receiver makes of them, so such a packet is refused.
 namespace centrifuge
 
+/// How much is remembered, and for how long.
 @derive(Copy)
 pub struct FragmentLimits {
     /// Packets in the making. Each takes about 64 KiB, so this is the 4 MiB that Linux allows too.
@@ -13,6 +14,7 @@ pub struct FragmentLimits {
     pub life: u64 = 60_000_000_000
 }
 
+/// What became of a frame.
 @derive(Copy, Eq, std.Show)
 pub enum Mended {
     /// The frame has no fragment. Use it as it is.
@@ -23,6 +25,7 @@ pub enum Mended {
     Refused(Refusal)
 }
 
+/// Why a fragment isn't used.
 @derive(Copy, Eq, std.Show)
 pub enum Refusal {
     /// The capture has only a part of the fragment.
@@ -37,6 +40,8 @@ pub enum Refusal {
     Size
     /// The headers before the fragments are longer than `HEADERS_MAX`.
     Headers
+    /// `tube` isn't about this frame, which is a mistake of the caller.
+    Mismatch
 }
 
 /// Room for the headers that come before the data.
@@ -77,6 +82,7 @@ priv struct Piece {
     follows: u8
 }
 
+/// The packets in the making.
 pub struct Fragments {
     priv life: u64
     priv making: Vec<Making>
@@ -114,6 +120,7 @@ pub fn Fragments.evictions(f: Fragments) -> u64 { f.evicted }
 pub fn Fragments.add(mut f: Fragments, frame: [u8], tube: Tube, now: u64) -> Mended {
     f.from = 0
     f.to = 0
+    if tube.size != frame.len() { return .Refused(.Mismatch) }
     let found = find_piece(frame, tube) catch { Broken { why } => return .Refused(why) }
     let .Some(p) = found else { return .Unbroken }
     let size = p.end - p.data
@@ -154,7 +161,7 @@ priv fn find_piece(frame: [u8], tube: Tube) -> Option<Piece> fails { Broken } {
             if p.more() || p.offset() != 0 { return .Some(piece4(p, l, tube.network(frame, i))?) }
         }
         if l.kind is .Fragment && i > 0 {
-            let g = Fragment.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
+            let g = Ipv6Fragment.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
             // A single fragment that is the whole packet is allowed (RFC 6946).
             if g.more() || g.offset() != 0 { return .Some(piece6(frame, tube, i, g)?) }
         }
@@ -179,7 +186,7 @@ priv fn piece4(p: Ipv4, l: Layer, network: Option<u32>) -> Piece fails { Broken 
     }
 }
 
-priv fn piece6(frame: [u8], tube: Tube, i: u64, g: Fragment) -> Piece fails { Broken } {
+priv fn piece6(frame: [u8], tube: Tube, i: u64, g: Ipv6Fragment) -> Piece fails { Broken } {
     let l = tube.layer(i)
     let n = i
     while n > 0 && !(tube.layer(n).kind is .Ipv6) { n -= 1 }

@@ -9,6 +9,7 @@
 /// until its reader skips it.
 namespace centrifuge
 
+/// How much is remembered. `buffers` times twice the `window` is most of the memory.
 @derive(Copy)
 pub struct StreamLimits {
     pub connections: u64 = 4_096
@@ -39,12 +40,15 @@ pub struct Turn {
     pub reset: bool = false
 }
 
+/// What became of a frame.
 @derive(Copy, Eq, std.Show)
 pub enum Fed {
     /// There is no TCP in this frame, or only a part of its header.
     NotTcp
     /// The checksum is wrong, so the receiver didn't take it either.
     BadSum
+    /// `tube` isn't about this frame, which is a mistake of the caller.
+    Mismatch
     Turn(Turn)
 }
 
@@ -99,6 +103,7 @@ priv struct Connection {
     sides: [Side; 2] = [Side {}; 2]
 }
 
+/// The connections, and the bytes of them that weren't read yet.
 pub struct Streams {
     priv window: u64
     priv hash: std.crypto.SipKey
@@ -228,6 +233,7 @@ priv struct Segment {
 
 /// Takes the TCP segment in `frame`, if there is one. `tube` is what `spin` found in this frame.
 pub fn Streams.add(mut s: Streams, frame: [u8], tube: Tube) -> Fed {
+    if tube.size != frame.len() { return .Mismatch }
     let i: u64 = 0
     while i < tube.len() && !(tube.layer(i).kind is .Tcp) { i += 1 }
     if i == tube.len() { return .NotTcp }

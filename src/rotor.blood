@@ -1,0 +1,53 @@
+/// Layers, fragments and streams in one call, each given the bytes that belong to it.
+namespace centrifuge
+
+/// What you need for the traffic of one place. All memory is taken at the start.
+pub struct Rotor {
+    /// The layers of `Rotor.packet`.
+    pub tube: Tube
+    pub fragments: Fragments
+    /// Read from it with the `flow` and `side` of a `Turn`.
+    pub streams: Streams
+}
+
+/// What became of a frame.
+@derive(Copy, Eq, std.Show)
+pub struct Taken {
+    pub mended: Mended
+    /// `NotTcp` too if the frame is a piece of a packet that isn't complete, or was refused.
+    pub fed: Fed
+}
+
+/// `key` must be secret and random, or others can make connections that are slow to find.
+pub fn Rotor.new(fragments: FragmentLimits, streams: StreamLimits, key: [u8; 16]) -> Rotor {
+    Rotor {
+        tube: Tube.new(), fragments: Fragments.new(fragments), streams: Streams.new(streams, key)
+    }
+}
+
+/// Takes the next frame. `wire` is how long it was before the capture cut it, if it did, and `now`
+/// its time in nanoseconds.
+///
+/// A fragment goes to the streams only once its packet is whole, and its checksum can be checked.
+pub fn Rotor.add(
+    mut r: Rotor, frame: [u8], wire: u64, link: Link, now: u64
+) -> Taken requires frame.len() <= 0xffff_ffff {
+    spin(frame, wire, link, mut r.tube)
+    let mended = r.fragments.add(frame, r.tube, now)
+    let fed: Fed = match mended {
+        .Unbroken => r.streams.add(frame, r.tube)
+        .Packet => {
+            r.fragments.spin(mut r.tube)
+            r.streams.add(r.fragments.packet(), r.tube)
+        }
+        .Waiting | .Refused(_) => .NotTcp
+    }
+    Taken { mended, fed }
+}
+
+/// The bytes that `tube` is about now: the whole packet if `frame` was its last piece, and `frame`
+/// itself if not. Give it the same frame as `add`.
+pub fn Rotor.packet(r: Rotor, frame: [u8]) -> [u8] {
+    let whole = r.fragments.packet()
+    if whole.len() > 0 { whole } else { frame }
+}

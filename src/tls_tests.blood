@@ -95,7 +95,7 @@ test "TLS: what a client hello says" {
     ]))
     let h = centrifuge.TlsClientHello.of(m)?
     assert h.version == 0x0303 && h.random.len() == 32 && h.session.eq([1, 2, 3])
-    assert h.ciphers.eq([0x13, 1, 0xc0, 0x2f]) && h.compressions.eq([0])
+    assert h.ciphers.raw.eq([0x13, 1, 0xc0, 0x2f]) && h.compressions.eq([0])
     assert h.server()? is .Some(name) && name.eq(b"a.test")
     let all = h.extensions
     let seen: u64 = 0
@@ -108,9 +108,9 @@ test "TLS: what a client hello says" {
                 assert list.next()? is .Some(n) && n.eq(b"http/1.1")
                 assert list.next()? is .None
             }
-            .Versions(v) => assert v.eq([3, 4, 3, 3])
-            .Groups(g) => assert g.eq([0, 29, 0, 23])
-            .Signatures(s) => assert s.eq([8, 4])
+            .Versions(v) => assert v.raw.eq([3, 4, 3, 3])
+            .Groups(g) => assert g.raw.eq([0, 29, 0, 23])
+            .Signatures(s) => assert s.raw.eq([8, 4])
             .Keys(keys) => {
                 let list = keys
                 assert list.next()? is .Some(k) && k.group == 29 && k.key.eq([9, 9])

@@ -32,7 +32,7 @@ fn put_name(
 }
 
 fn show_data(
-    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.Data, kind: u16
+    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.DnsData, kind: u16
 ) fails { centrifuge.Fault } {
     match x {
         .Address(a) => put_ip(mut out, if a.len() == 4 { "dns.a" } else { "dns.aaaa" }, a)
@@ -80,13 +80,13 @@ fn show_data(
     }
 }
 
-fn put_kinds(mut out: std.bytes.Bytes, all: centrifuge.Kinds) fails { centrifuge.Fault } {
+fn put_kinds(mut out: std.bytes.Bytes, all: centrifuge.DnsKinds) fails { centrifuge.Fault } {
     let kinds = all
     while kinds.next()? is .Some(k) { put(mut out, "dns.resp.type", k.to_u64()) }
 }
 
 fn show_newer(
-    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.Data
+    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.DnsData
 ) fails { centrifuge.Fault } {
     match x {
         .Service { priority, target, parameters } => {

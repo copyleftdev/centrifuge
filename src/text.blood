@@ -12,6 +12,7 @@ pub fn write_mac(a: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
+/// As 192.0.2.1.
 pub fn write_ipv4(a: [u8], mut out: std.bytes.Bytes) requires a.len() == 4 {
     for i in 0..4 {
         if i > 0 { out.push_byte('.') }

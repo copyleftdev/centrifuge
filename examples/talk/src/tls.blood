@@ -34,7 +34,7 @@ fn State.tls(
         }
         _ => {}
     }
-    s.streams.consume(flow, side, x.used)
+    s.rotor.streams.consume(flow, side, x.used)
     true
 }
 
@@ -111,10 +111,8 @@ fn State.extensions(
     }
 }
 
-fn State.numbers(mut s: State, flow: u64, side: u64, name: str, b: [u8]) {
-    for i in 0..b.len() / 2 {
-        s.say(flow, side, name, hex_number(std.bytes.load_u16_be(b, 2 * i).to_u64(), 4))
-    }
+fn State.numbers(mut s: State, flow: u64, side: u64, name: str, all: centrifuge.U16s) {
+    for i in 0..all.len() { s.say(flow, side, name, hex_number(all.at(i).to_u64(), 4)) }
 }
 
 fn hex_number(n: u64, digits: u64) -> str {
