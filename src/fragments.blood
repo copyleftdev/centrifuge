@@ -51,7 +51,7 @@ const PACKET_MAX: u64 = 65_535
 priv struct Making {
     used: bool = false
     refused: Option<Refusal> = .None
-    key: [u8; 40] = [0; 40]
+    key: [u8; 44] = [0; 44]
     since: u64 = 0
     /// How many blocks are here.
     have: u64 = 0
@@ -65,7 +65,7 @@ priv struct Making {
 /// One fragment of a frame. Places are in the frame.
 @derive(Copy)
 priv struct Piece {
-    key: [u8; 40]
+    key: [u8; 44]
     six: bool
     headers: u64
     data: u64
@@ -84,6 +84,7 @@ pub struct Fragments {
     priv marks: Vec<u64>
     priv from: u64 = 0
     priv to: u64 = 0
+    priv network: Option<u32> = .None
     priv evicted: u64 = 0
 }
 
@@ -98,6 +99,12 @@ pub fn Fragments.new(
 
 /// The packet that the last `add` completed: an IP header and all that follows, for `Link.Raw`.
 pub fn Fragments.packet(f: Fragments) -> [u8] { f.bytes[f.from..f.to] }
+
+/// Separates that packet into layers, in the same virtual network that its fragments were in.
+pub fn Fragments.spin(f: Fragments, mut tube: Tube) {
+    spin(f.packet(), f.to - f.from, .Raw, mut tube)
+    tube.around = f.network
+}
 
 /// How many packets were given up early because there was no room.
 pub fn Fragments.evictions(f: Fragments) -> u64 { f.evicted }
@@ -127,13 +134,24 @@ pub fn Fragments.add(mut f: Fragments, frame: [u8], tube: Tube, now: u64) -> Men
 @derive(Copy)
 priv struct Broken { why: Refusal }
 
+/// Keys end with the virtual network, so that the same addresses in two of them don't mix. It has
+/// 24 bits, and the byte before says that there is one.
+priv fn put_network(mut key: [u8; 44], network: Option<u32>) {
+    if network is .Some(n) { std.bytes.store_u32_be_slice(mut key, 40, n | 0x0100_0000) }
+}
+
+priv fn get_network(key: [u8; 44]) -> Option<u32> {
+    let n = std.bytes.load_u32_be(key, 40)
+    if n == 0 { .None } else { .Some(n & 0x00ff_ffff) }
+}
+
 /// The outermost fragment of a frame.
 priv fn find_piece(frame: [u8], tube: Tube) -> Option<Piece> fails { Broken } {
     for i in 0..tube.len() {
         let l = tube.layer(i)
         if l.kind is .Ipv4 {
             let p = Ipv4.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
-            if p.more() || p.offset() != 0 { return .Some(piece4(p, l)?) }
+            if p.more() || p.offset() != 0 { return .Some(piece4(p, l, tube.network(frame, i))?) }
         }
         if l.kind is .Fragment && i > 0 {
             let g = Fragment.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
@@ -144,16 +162,17 @@ priv fn find_piece(frame: [u8], tube: Tube) -> Option<Piece> fails { Broken } {
     .None
 }
 
-priv fn piece4(p: Ipv4, l: Layer) -> Piece fails { Broken } {
+priv fn piece4(p: Ipv4, l: Layer, network: Option<u32>) -> Piece fails { Broken } {
     let length = p.length().to_u64()
     if length == 0 { fail Broken { why: .Length } }
     if l.end - l.at != length { fail Broken { why: .Cut } }
-    let key: [u8; 40] = [0; 40]
+    let key: [u8; 44] = [0; 44]
     let _ = std.slice.copy_bytes(mut key[0..4], p.source())
     let _ = std.slice.copy_bytes(mut key[16..20], p.target())
     std.bytes.store_u16_be_slice(mut key, 32, p.id())
     key[36] = p.protocol()
     key[37] = 4
+    put_network(mut key, network)
     Piece {
         key, six: false, headers: l.at, data: l.body, end: l.end, offset: p.offset()
         more: p.more(), follows_at: l.at + 9, follows: p.protocol()
@@ -170,11 +189,12 @@ priv fn piece6(frame: [u8], tube: Tube, i: u64, g: Fragment) -> Piece fails { Br
     if p.length() == 0 { fail Broken { why: .Length } }
     if ip.cut { fail Broken { why: .Cut } }
     if l.at - ip.at > HEADERS_MAX { fail Broken { why: .Headers } }
-    let key: [u8; 40] = [0; 40]
+    let key: [u8; 44] = [0; 44]
     let _ = std.slice.copy_bytes(mut key[0..16], p.source())
     let _ = std.slice.copy_bytes(mut key[16..32], p.target())
     std.bytes.store_u32_be_slice(mut key, 32, g.id())
     key[37] = 6
+    put_network(mut key, tube.network(frame, n))
     let before = tube.layer(i - 1)
     Piece {
         key, six: true, headers: ip.at, data: l.at + FRAGMENT_SIZE, end: ip.end
@@ -184,7 +204,7 @@ priv fn piece6(frame: [u8], tube: Tube, i: u64, g: Fragment) -> Piece fails { Br
 }
 
 /// The place for the packet with this key: its own, a free one, or that of the oldest.
-priv fn Fragments.slot(mut f: Fragments, key: [u8; 40], now: u64) -> u64 {
+priv fn Fragments.slot(mut f: Fragments, key: [u8; 44], now: u64) -> u64 {
     let best: u64 = 0
     let least = std.u64.MAX
     for i in 0..f.making.len() {
@@ -262,6 +282,7 @@ priv fn Fragments.finish(mut f: Fragments, n: u64, six: bool) -> Mended {
     }
     f.from = at
     f.to = at + m.headers + m.reach
+    f.network = get_network(m.key)
     f.making[n].used = false
     seal(mut f.bytes[at..at + m.headers], length.to_u16(), six)
     .Packet

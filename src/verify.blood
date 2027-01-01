@@ -1,4 +1,4 @@
-/// Whether the checksums over a whole TCP, UDP or ICMP message are right.
+/// Whether the checksums over a whole TCP, UDP, ICMP or GRE message are right.
 namespace centrifuge
 
 @derive(Copy, Eq, std.Show)
@@ -20,9 +20,13 @@ pub fn Tube.check(t: Tube, frame: [u8], i: u64) -> Check requires i < t.len() {
     let b = l.of(frame)
     if l.kind is .Ipv4 { return good(checksum(frame[l.at..l.body]) == 0) }
     if l.kind is .Udp && std.bytes.load_u16_be(b, 6) == 0 { return .Absent }
+    if l.kind is .Gre {
+        let g = Gre.of(b) catch { Fault { .. } => return .Unknown }
+        if g.sum() is .None { return .Absent }
+    }
     if l.cut || i == 0 { return .Unknown }
     match l.kind {
-        .Icmp => good(checksum(b) == 0)
+        .Icmp | .Gre => good(checksum(b) == 0)
         .Icmpv6 => t.with_pseudo(frame, i, 58)
         .Tcp => t.with_pseudo(frame, i, 6)
         .Udp => t.with_pseudo(frame, i, 17)

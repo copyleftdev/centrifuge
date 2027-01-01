@@ -13,7 +13,7 @@ Each frame ends up in one of these groups:
   other    tshark means something else by a field, for a reason that `explain` gives
   differs  anything else, and each one is to be explained or fixed
 """
-import collections, os, pathlib, re, subprocess, sys
+import collections, hashlib, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE = os.environ.get("TSHARK", "centrifuge-tshark")
@@ -28,7 +28,8 @@ tcp.relative_sequence_numbers:FALSE tcp.analyze_sequence_numbers:FALSE""".split(
 def fields():
     names = set()
     for f in (ROOT / "examples/spin/src").glob("*.blood"):
-        names |= set(re.findall(r'"((?:frame|eth|vlan|llc|sll|arp|ipv?6?|ah|tcp|udp|dns|icmp)'
+        names |= set(re.findall(r'"((?:frame|eth|vlan|llc|sll|arp|ipv?6?|ah|tcp|udp|dns|icmp|mpls|gre|vxlan'
+                                r'|geneve)'
                                 r'\.[a-z0-9_.]+)"', f.read_text()))
     for n in ("icmp", "icmpv6"):
         names |= {f"{n}.type", f"{n}.code", f"{n}.checksum", f"{n}.checksum.status"}
@@ -153,6 +154,9 @@ def main():
     files = sorted(f for f in captures.iterdir()
                    if re.search(r"\.p?cap(ng)?$", f.name) and only in f.name)
     names = fields()
+    # Answers are only good for the fields that were asked for.
+    work = work / hashlib.sha256(" ".join(names).encode()).hexdigest()[:12]
+    work.mkdir(exist_ok=True)
     run_tshark(captures, work, files, names)
     exe = work / "spin"
     subprocess.run(["nice", "-n", "19", BLOOD, "build", "centrifuge_spin.main", "-o", str(exe)],

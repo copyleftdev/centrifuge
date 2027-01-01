@@ -1,0 +1,212 @@
+/// Tests of packets in tunnels, and of the same addresses in different virtual networks.
+namespace centrifuge.tunnel_tests
+
+fn kinds(frame: [u8], mut tube: centrifuge.Tube) -> str {
+    centrifuge.spin(frame, frame.len(), .Raw, mut tube)
+    let out = ""
+    for i in 0..tube.len() { out.push("${tube.layer(i).kind} ".replace("Kind.", "")) }
+    out.push("${tube.stop()}")
+    out
+}
+
+fn ipv4(protocol: u8, flags: u16, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0x45, 0, 0, 0, 0, 9, 0, 0, 64, protocol, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    b.put_u16_be(2, (20 + data.len()).to_u16())
+    b.put_u16_be(6, flags)
+    b.push_bytes(data)
+    b
+}
+
+fn udp(target: u16, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [200, 1, 0, 0, 0, 0, 0, 0]
+    b.put_u16_be(2, target)
+    b.put_u16_be(4, (8 + data.len()).to_u16())
+    b.push_bytes(data)
+    b
+}
+
+fn join(a: [u8], b: [u8]) -> Vec<u8> { let out = a.to_vec(); out.push_bytes(b); out }
+
+/// An Ethernet header for IPv4, and then the packet.
+fn ethernet(b: [u8]) -> Vec<u8> { join([1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 8, 0], b) }
+
+fn vxlan(network: u8, b: [u8]) -> Vec<u8> {
+    ipv4(17, 0, udp(4_789, join([8, 0, 0, 0, 0, 1, network, 0], ethernet(b))))
+}
+
+/// One TCP segment without a checksum that fits anything but the addresses above.
+fn segment(seq: u32, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x50, 16, 0, 0, 0, 0, 0, 0]
+    b.put_u32_be(4, seq)
+    b.push_bytes(data)
+    let sum = centrifuge.pseudo_header([10, 0, 0, 1], [10, 0, 0, 2], 6, b.len()).add(b).finish()
+    b.put_u16_be(16, sum)
+    b
+}
+
+test "VXLAN: the packet inside is found, and its network" {
+    let t = centrifuge.Tube.new()
+    let b = vxlan(7, ipv4(6, 0, segment(1, b"hi")))
+    assert kinds(b, mut t) == "Ipv4 Udp Vxlan Ethernet Ipv4 Tcp Stop.Data"
+    assert t.network(b, 5) == .Some(0x0107) && t.network(b, 2) is .None
+    assert t.check(b, 5) is .Good
+    assert t.find(.Ipv4) is .Some(x) && x.at == 0
+    assert t.innermost(.Ipv4) is .Some(y) && y.at == 50
+    assert t.innermost(.Arp) is .None
+    let v = centrifuge.Vxlan.of([0x88, 0, 0, 5, 0, 1, 7, 0])?
+    assert v.group() == .Some(5) && v.network() == 0x0107 && v.flags() == 0x8800
+    // The old port of Linux, and a header without a network.
+    b.put_u16_be(22, 8_472)
+    assert kinds(b, mut t) == "Ipv4 Udp Vxlan Ethernet Ipv4 Tcp Stop.Data"
+    b[28] = 0
+    assert kinds(b, mut t) == "Ipv4 Udp Stop.Bad { 0: Fault { why: Why.Value, at: 28 } }"
+    // Only the target port counts.
+    b.put_u16_be(20, 4_789)
+    b.put_u16_be(22, 9_999)
+    assert kinds(b, mut t) == "Ipv4 Udp Stop.Data"
+}
+
+test "Geneve: options, and what it carries" {
+    let t = centrifuge.Tube.new()
+    let inner = ipv4(6, 0, segment(1, []))
+    let h: [u8] = [3, 0x40, 8, 0, 0, 1, 7, 0, 1, 2, 0x83, 1, 9, 9, 9, 9, 0, 1, 2, 0]
+    let b = ipv4(17, 0, udp(6_081, join(h, inner)))
+    assert kinds(b, mut t) == "Ipv4 Udp Geneve Ipv4 Tcp Stop.End"
+    assert t.network(b, 4) == .Some(0x0107)
+    let g = centrifuge.Geneve.of(h)?
+    assert g.critical() && !g.control() && g.kind() == 0x0800 && g.size() == 20
+    let o = g.options()
+    let .Some(x) = o.next()? else { assert false; return }
+    assert x.class == 0x0102 && x.kind == 0x83 && x.data.eq([9, 9, 9, 9])
+    let .Some(y) = o.next()? else { assert false; return }
+    assert y.class == 1 && y.kind == 2 && y.data.len() == 0
+    assert o.next()? is .None
+    // An option that is longer than all of them, a header that isn't all here, and version 1.
+    let wrong = centrifuge.Geneve.of([1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1])?.options()
+    assert (try wrong.next()) is .Err(f) && f.at == 11
+    assert (try centrifuge.Geneve.of(h[..19])) is .Err(f2) && f2.why is .Short
+    assert (try centrifuge.Geneve.of([0x40, 0, 8, 0, 0, 0, 0, 0])) is .Err(f3) && f3.why is .Value
+}
+
+test "GRE: every optional field is where the flags say" {
+    let g = centrifuge.Gre.of([0xb0, 0, 8, 0, 1, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0xff])?
+    assert g.size() == 16 && g.version() == 0 && g.kind() == 0x0800 && g.flags() == 0xb000
+    assert g.sum() == .Some(0x0102) && g.key() == .Some(3) && g.sequence() == .Some(4)
+    assert g.acknowledged() is .None && g.call() is .None
+    let s = centrifuge.Gre.of([0x10, 0, 8, 0, 0, 0, 0, 4])?
+    // The same flag in version 0 means nothing.
+    let a = centrifuge.Gre.of([0x20, 0x80, 8, 0, 0, 0, 0, 4])?
+    assert a.size() == 8 && a.acknowledged() is .None
+    assert s.sum() is .None && s.key() is .None && s.sequence() == .Some(4)
+    // Two routes, and then the one without a length that ends them.
+    let r = centrifuge.Gre.of([
+        0x40, 0, 8, 0, 0, 0, 0, 0, 8, 0, 0, 4, 1, 1, 1, 1, 8, 0, 0, 0, 0xff
+    ])?
+    assert r.size() == 20
+    let short = try centrifuge.Gre.of([0x40, 0, 8, 0, 0, 0, 0, 0, 8, 0, 0, 1, 1])
+    assert short is .Err(f) && f.why is .Short
+    assert (try centrifuge.Gre.of([0, 2, 8, 0])) is .Err(f2) && f2.why is .Value && f2.at == 1
+    assert (try centrifuge.Gre.of([0x20, 0, 8, 0, 1, 2, 3])) is .Err(_)
+}
+
+test "GRE: checksums, keepalives, and the calls of PPTP" {
+    let t = centrifuge.Tube.new()
+    let inner = ipv4(6, 0, segment(1, []))
+    let g = join([0x80, 0, 8, 0, 0, 0, 0, 0], inner)
+    let sum = centrifuge.checksum(g)
+    g.put_u16_be(4, sum)
+    let b = ipv4(47, 0, g)
+    assert kinds(b, mut t) == "Ipv4 Gre Ipv4 Tcp Stop.End"
+    assert t.check(b, 1) is .Good
+    b[40] ^= 1
+    assert t.check(b, 1) is .Bad
+    let plain = ipv4(47, 0, [0, 0, 0, 0])
+    assert kinds(plain, mut t) == "Ipv4 Gre Stop.End"
+    assert t.check(plain, 1) is .Absent
+    // 2 bytes for call 5, and padding that isn't part of it.
+    let p = ipv4(47, 0, [
+        0x30, 0x81, 0x88, 0x0b, 0, 2, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0xc0, 0x21, 0, 0
+    ])
+    assert kinds(p, mut t) == "Ipv4 Gre Stop.Unknown { 0: 34827 }"
+    let l = t.layer(1)
+    assert l.payload(p).eq([0xc0, 0x21])
+    let c = centrifuge.Gre.of(l.of(p))?
+    assert c.call() == .Some((2, 5)) && c.sequence() == .Some(6) && c.acknowledged() == .Some(7)
+}
+
+test "NVGRE has a virtual network, and other keys aren't one" {
+    let t = centrifuge.Tube.new()
+    let inner = ethernet(ipv4(6, 0, segment(1, [])))
+    let b = ipv4(47, 0, join([0x20, 0, 0x65, 0x58, 0, 1, 7, 99], inner))
+    assert kinds(b, mut t) == "Ipv4 Gre Ethernet Ipv4 Tcp Stop.End"
+    assert t.network(b, 4) == .Some(0x0107)
+    let other = ipv4(47, 0, join([0x20, 0, 8, 0, 0, 1, 7, 99], ipv4(6, 0, segment(1, []))))
+    assert kinds(other, mut t) == "Ipv4 Gre Ipv4 Tcp Stop.End"
+    assert t.network(other, 3) is .None
+}
+
+/// What is found below an MPLS label when it starts with this byte.
+fn below(label: u8, first: u8) -> str {
+    let tube = centrifuge.Tube.new()
+    kinds(ipv4(137, 0, [0, 0, (label << 4) | 1, 9, first, 0, 0, 0]), mut tube)
+}
+
+test "MPLS: a stack, and what is below it" {
+    let t = centrifuge.Tube.new()
+    let inner = ipv4(6, 0, segment(1, []))
+    let m = centrifuge.Mpls.of([0x12, 0x34, 0x5b, 64])?
+    assert m.label() == 0x12345 && m.class() == 5 && m.bottom() && m.ttl() == 64
+    let stack: [u8] = [0, 1, 0, 9, 0, 2, 1, 9]
+    for outer in [ipv4(137, 0, join(stack, inner)), ipv4(17, 0, udp(6_635, join(stack, inner)))] {
+        let all = kinds(outer, mut t)
+        assert all.ends_with("Mpls Mpls Ipv4 Tcp Stop.End")
+    }
+    // The header that follows is broken, which tells what it was taken for.
+    assert below(9, 0x45).contains("Bad") && below(9, 0x60).contains("Bad")
+    assert below(9, 0x44) == "Ipv4 Mpls Stop.Data" && below(9, 0) == "Ipv4 Mpls Stop.Data"
+    assert below(0, 0x10).contains("Bad") && below(2, 0x10).contains("Bad")
+    assert kinds(ipv4(137, 0, [0, 0, 0x91, 9]), mut t) == "Ipv4 Mpls Stop.End"
+    assert kinds(ipv4(137, 0, [0, 0, 0x90, 9]), mut t).contains("Short")
+}
+
+test "the same addresses in two virtual networks are two connections" {
+    let t = centrifuge.Tube.new()
+    let s = centrifuge.Streams.new(.{ connections: 4, buffers: 4, window: 1_024 }, [1; 16])
+    let flows: Vec<u64> = []
+    for (network, text) in [(7u8, "ab"), (8u8, "xy")] {
+        let b = vxlan(network, ipv4(6, 0, segment(1, std.bytes.of_str(text))))
+        centrifuge.spin(b, b.len(), .Raw, mut t)
+        let .Turn(x) = s.add(b, t) else { assert false; return }
+        assert x.opened && !x.conflict && x.fresh == 2
+        flows.push(x.flow)
+    }
+    assert flows[0] != flows[1]
+    assert s.ready(flows[0], 0).eq(b"ab") && s.ready(flows[1], 0).eq(b"xy")
+}
+
+test "fragments in two virtual networks don't mix, and the packet keeps its network" {
+    let t = centrifuge.Tube.new()
+    let f = centrifuge.Fragments.new(.{ packets: 4 })
+    let s = centrifuge.Streams.new(.{ connections: 4, buffers: 4, window: 1_024 }, [1; 16])
+    let flows: Vec<u64> = []
+    for first in [true, false] {
+        for network in [7u8, 8] {
+            let whole = segment(1, [network; 12])
+            let piece = if first { ipv4(6, 0x2000, whole[..16]) } else { ipv4(6, 2, whole[16..]) }
+            let b = vxlan(network, piece)
+            centrifuge.spin(b, b.len(), .Raw, mut t)
+            let r = f.add(b, t, 0)
+            if first { assert r is .Waiting; continue }
+            assert r is .Packet
+            f.spin(mut t)
+            assert t.network(f.packet(), 1) == .Some(0x0100 + network.to_u32())
+            let .Turn(x) = s.add(f.packet(), t) else { assert false; return }
+            assert x.fresh == 12 && !x.conflict
+            flows.push(x.flow)
+        }
+    }
+    // The next frame isn't in that network any more.
+    let b = ipv4(6, 0, segment(1, []))
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    assert flows[0] != flows[1] && t.network(b, 1) is .None
+}

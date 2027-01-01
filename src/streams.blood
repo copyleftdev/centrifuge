@@ -86,7 +86,7 @@ const RANGES_MAX: u64 = 16
 
 @derive(Copy)
 priv struct Connection {
-    key: [u8; 40] = [0; 40]
+    key: [u8; 44] = [0; 44]
     /// The next one with the same hash, or the next free one.
     chain: u32 = NONE
     older: u32 = NONE
@@ -256,7 +256,7 @@ pub fn Streams.add(mut s: Streams, frame: [u8], tube: Tube) -> Fed {
 
 /// The addresses and ports with the lower end first, so that both directions have the same key, and
 /// which end sent this.
-priv fn flow_key(frame: [u8], tube: Tube, tcp: u64, t: Tcp) -> Option<([u8; 40], u64)> {
+priv fn flow_key(frame: [u8], tube: Tube, tcp: u64, t: Tcp) -> Option<([u8; 44], u64)> {
     let n = tcp
     while n > 0 {
         n -= 1
@@ -272,12 +272,13 @@ priv fn flow_key(frame: [u8], tube: Tube, tcp: u64, t: Tcp) -> Option<([u8; 40],
         let to = frame[at + size..at + 2 * size]
         let order = std.bytes.cmp(from, to)
         let second = order is .Greater || (order is .Equal && t.source() > t.target())
-        let key: [u8; 40] = [0; 40]
+        let key: [u8; 44] = [0; 44]
         let _ = std.slice.copy_bytes(mut key[0..size], if second { to } else { from })
         let _ = std.slice.copy_bytes(mut key[16..16 + size], if second { from } else { to })
         std.bytes.store_u16_be_slice(mut key, 32, if second { t.target() } else { t.source() })
         std.bytes.store_u16_be_slice(mut key, 34, if second { t.source() } else { t.target() })
         key[36] = version
+        put_network(mut key, tube.network(frame, n))
         return .Some((key, if second { 1 } else { 0 }))
     }
     .None
@@ -497,10 +498,10 @@ priv fn insert(mut d: Side, r: Range) -> bool {
 
 // Connections are found by their ends, and kept in the order in which they were last used.
 
-priv fn Streams.home(s: Streams, key: [u8; 40]) -> u64 { s.hash.hash13(key) & (s.heads.len() - 1) }
+priv fn Streams.home(s: Streams, key: [u8; 44]) -> u64 { s.hash.hash13(key) & (s.heads.len() - 1) }
 
 /// The connection with this key, which is a new one if there was none.
-priv fn Streams.find(mut s: Streams, key: [u8; 40], mut opened: bool) -> u64 {
+priv fn Streams.find(mut s: Streams, key: [u8; 44], mut opened: bool) -> u64 {
     let home = s.home(key)
     let i = s.heads[home]
     while i != NONE {

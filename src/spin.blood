@@ -25,6 +25,10 @@ pub enum Kind {
     Tcp
     Udp
     Dns
+    Mpls
+    Gre
+    Vxlan
+    Geneve
 }
 
 /// Where a layer is in the frame: its header from `at`, and what it carries from `body` to `end`.
@@ -69,6 +73,8 @@ pub struct Tube {
     priv rows: [Row; 24] = [Row {}; 24]
     priv count: u64 = 0
     priv stop: Stop = .End
+    /// The virtual network that the whole frame was in, if it came out of fragments.
+    priv around: Option<u32> = .None
 }
 
 pub fn Tube.new() -> Tube { Tube {} }
@@ -86,6 +92,13 @@ pub fn Tube.layer(t: Tube, i: u64) -> Layer requires i < t.len() {
 /// The outermost layer of this kind.
 pub fn Tube.find(t: Tube, kind: Kind) -> Option<Layer> {
     for i in 0..t.count { if t.rows[i].kind == kind { return .Some(t.layer(i)) } }
+    .None
+}
+
+/// The innermost layer of this kind: in a tunnel, that of the packet inside.
+pub fn Tube.innermost(t: Tube, kind: Kind) -> Option<Layer> {
+    let i = t.count
+    while i > 0 { i -= 1; if t.rows[i].kind == kind { return .Some(t.layer(i)) } }
     .None
 }
 
@@ -126,6 +139,7 @@ pub fn spin(
     frame: [u8], wire: u64, link: Link, mut tube: Tube
 ) requires frame.len() <= 0xffff_ffff {
     tube.count = 0
+    tube.around = .None
     let next = outermost(frame, link)
     let at: u64 = 0
     let end = frame.len()
@@ -179,14 +193,27 @@ priv fn Layer.limit(mut l: Layer, size: u64) {
     if !l.cut { l.end = l.at + size }
 }
 
+/// The rare kinds are real calls, and get a copy: a layer that a call can change has to be in
+/// memory, which would make all the others slower too.
 @inline(always)
 priv fn step(frame: [u8], mut l: Layer) -> Next fails { Fault } {
     let b = frame[l.at..l.end]
     match l.kind {
         .Null | .Cooked | .Cooked2 | .Ethernet | .Vlan | .Llc | .Arp => step_link(b, mut l)?
         .Ipv4 | .Ipv6 => step_ip(b, mut l)?
-        .HopByHop | .Destination | .Routing | .Fragment | .Auth => step_between(b, mut l)?
+        .HopByHop | .Destination | .Routing | .Fragment | .Auth => {
+            let copy = l
+            let next = step_between(b, mut copy)?
+            l = copy
+            next
+        }
         .Icmp | .Icmpv6 | .Tcp | .Udp => step_transport(b, mut l)?
+        .Mpls | .Gre | .Vxlan | .Geneve => {
+            let copy = l
+            let next = step_tunnel(b, mut copy)?
+            l = copy
+            next
+        }
         .Dns => { let d = Dns.of(b)?; l.body += d.fixed_size(); halt(.End) }
     }
 }
@@ -262,6 +289,8 @@ priv fn by_type(kind: u16) -> Next {
         0x86dd => go(.Ipv6)
         0x0806 | 0x8035 => go(.Arp)
         0x8100 | 0x88a8 | 0x9100 => go(.Vlan)
+        0x8847 | 0x8848 => go(.Mpls)
+        ETHERNET_BRIDGED => go(.Ethernet)
         _ => unknown(kind.to_u32())
     }
 }
@@ -277,10 +306,12 @@ priv fn by_protocol(number: u8) -> Next {
         41 => go(.Ipv6)
         43 => go(.Routing)
         44 => go(.Fragment)
+        47 => go(.Gre)
         51 => go(.Auth)
         58 => go(.Icmpv6)
         59 => halt(.End)
         60 => go(.Destination)
+        137 => go(.Mpls)
         _ => unknown(number.to_u32())
     }
 }
@@ -315,6 +346,7 @@ priv fn jumbo(options: Ipv6Options) -> Option<u64> {
     .None
 }
 
+@inline(never)
 priv fn step_between(b: [u8], mut l: Layer) -> Next fails { Fault } {
     let (size, follows): (u64, u8) = match l.kind {
         .HopByHop => {
@@ -353,7 +385,7 @@ priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
             if u.length() != 0 { l.limit(u.length().to_u64()) }
             if l.body == l.end && !l.cut { return halt(.End) }
             if is_dns(u.source()) || is_dns(u.target()) { return go(.Dns) }
-            halt(.Data)
+            by_port(u.target())
         }
         _ => {
             let _ = Icmp.of(b)?
@@ -366,6 +398,57 @@ priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
 /// DNS, multicast DNS, and LLMNR, which all have the same form.
 @inline(always)
 priv fn is_dns(port: u16) -> bool { port == 53 || port == 5353 || port == 5355 }
+
+/// Tunnels always have their port as the target. The source is any, to spread the load.
+@inline(always)
+priv fn by_port(target: u16) -> Next {
+    match target {
+        // Linux used 8472 before there was an official number.
+        4789 | 8472 => go(.Vxlan)
+        6081 => go(.Geneve)
+        6635 => go(.Mpls)
+        _ => halt(.Data)
+    }
+}
+
+@inline(never)
+priv fn step_tunnel(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    let next = match l.kind {
+        .Mpls => {
+            let m = Mpls.of(b)?
+            l.body += MPLS_SIZE
+            if m.bottom() { by_label(b, m.label()) } else { go(.Mpls) }
+        }
+        .Gre => {
+            let g = Gre.of(b)?
+            l.body += g.size()
+            if g.call() is .Some(c) { l.limit(g.size() + c.0.to_u64()) }
+            by_type(g.kind())
+        }
+        .Vxlan => { let _ = Vxlan.of(b)?; l.body += VXLAN_SIZE; go(.Ethernet) }
+        _ => { let g = Geneve.of(b)?; l.body += g.size(); by_type(g.kind()) }
+    }
+    // Keepalives carry nothing. A stack of MPLS has to go on to its bottom, though.
+    let stack = l.kind is .Mpls && next.kind is .Mpls
+    if l.body == l.end && !l.cut && !stack { return halt(.End) }
+    next
+}
+
+/// What is below an MPLS stack is only known to those who agreed on the label. Two labels say it,
+/// and IP can be told by its version: whatever else is sent this way has to start with 0 or 1
+/// there, or may be taken for IP by every router on the way (RFC 4928).
+priv fn by_label(b: [u8], label: u32) -> Next {
+    if b.len() == MPLS_SIZE { return halt(.Data) }
+    match label {
+        0 => go(.Ipv4)
+        2 => go(.Ipv6)
+        _ => match b[MPLS_SIZE] >> 4 {
+            4 if b[MPLS_SIZE] & 15 >= 5 => go(.Ipv4)
+            6 => go(.Ipv6)
+            _ => halt(.Data)
+        }
+    }
+}
 
 /// Over TCP every message has its length before it. This finds the first in a segment that starts
 /// with one and holds all of it. Others need the whole stream.

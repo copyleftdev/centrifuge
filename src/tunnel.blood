@@ -1,0 +1,188 @@
+/// Headers that carry packets of another network: MPLS, GRE, VXLAN and Geneve.
+namespace centrifuge
+
+/// One entry of an MPLS label stack (RFC 3032).
+@derive(Copy)
+pub struct Mpls { priv raw: [u8] }
+
+pub const MPLS_SIZE: u64 = 4
+
+pub fn Mpls.of(b: [u8]) -> Mpls fails { Fault } {
+    expect_bytes(b, MPLS_SIZE)?
+    Mpls { raw: b[..MPLS_SIZE] }
+}
+
+pub fn Mpls.label(m: Mpls) -> u32 { std.bytes.load_u24_be(m.raw, 0) >> 4 }
+/// The traffic class, which used to be called EXP.
+pub fn Mpls.class(m: Mpls) -> u8 { (m.raw[2] >> 1) & 7 }
+/// Whether this is the last entry, right before what the stack carries.
+pub fn Mpls.bottom(m: Mpls) -> bool { m.raw[2] & 1 == 1 }
+pub fn Mpls.ttl(m: Mpls) -> u8 { m.raw[3] }
+
+/// A GRE header with all that is optional in it: version 0 (RFC 2784 and 2890, and the routing of
+/// RFC 1701), and version 1, which PPTP uses (RFC 2637).
+@derive(Copy)
+pub struct Gre { priv raw: [u8] }
+
+const GRE_FIXED: u64 = 4
+const GRE_SUM: u16 = 0x8000
+const GRE_ROUTING: u16 = 0x4000
+const GRE_KEY: u16 = 0x2000
+const GRE_SEQUENCE: u16 = 0x1000
+const GRE_ACK: u16 = 0x0080
+
+pub fn Gre.of(b: [u8]) -> Gre fails { Fault } {
+    expect_bytes(b, GRE_FIXED)?
+    let flags = std.bytes.load_u16_be(b, 0)
+    if flags & 7 > 1 { fail Fault { why: .Value, at: 1 } }
+    let size = GRE_FIXED
+    if flags & (GRE_SUM | GRE_ROUTING) != 0 { size += 4 }
+    if flags & GRE_KEY != 0 { size += 4 }
+    if flags & GRE_SEQUENCE != 0 { size += 4 }
+    if flags & 7 == 1 && flags & GRE_ACK != 0 { size += 4 }
+    expect_bytes(b, size)?
+    if flags & GRE_ROUTING != 0 { size = after_routes(b, size)? }
+    Gre { raw: b[..size] }
+}
+
+/// Goes past the routes, which end with one that has no length. Each takes at least 4 bytes.
+priv fn after_routes(b: [u8], from: u64) -> u64 fails { Fault } {
+    let at = from
+    for _ in 0..b.len() / 4 {
+        expect_bytes(b, at + 4)?
+        let length = b[at + 3].to_u64()
+        at += 4 + length
+        if length == 0 { return at }
+    }
+    fail Fault { why: .Short, at: b.len() }
+}
+
+pub fn Gre.size(g: Gre) -> u64 { g.raw.len() }
+/// All flags and the version, as they are.
+pub fn Gre.flags(g: Gre) -> u16 { std.bytes.load_u16_be(g.raw, 0) }
+pub fn Gre.version(g: Gre) -> u8 { g.raw[1] & 7 }
+/// What it carries, as an Ethernet type.
+pub fn Gre.kind(g: Gre) -> u16 { std.bytes.load_u16_be(g.raw, 2) }
+
+priv fn Gre.has(g: Gre, flag: u16) -> bool { g.flags() & flag != 0 }
+priv fn Gre.key_at(g: Gre) -> u64 {
+    if g.has(GRE_SUM | GRE_ROUTING) { GRE_FIXED + 4 } else { GRE_FIXED }
+}
+priv fn Gre.sequence_at(g: Gre) -> u64 { g.key_at() + (if g.has(GRE_KEY) { 4 } else { 0 }) }
+
+pub fn Gre.sum(g: Gre) -> Option<u16> {
+    if g.has(GRE_SUM) { .Some(std.bytes.load_u16_be(g.raw, GRE_FIXED)) } else { .None }
+}
+pub fn Gre.key(g: Gre) -> Option<u32> {
+    if g.has(GRE_KEY) { .Some(std.bytes.load_u32_be(g.raw, g.key_at())) } else { .None }
+}
+pub fn Gre.sequence(g: Gre) -> Option<u32> {
+    if !g.has(GRE_SEQUENCE) { return .None }
+    .Some(std.bytes.load_u32_be(g.raw, g.sequence_at()))
+}
+/// Only version 1 has it.
+pub fn Gre.acknowledged(g: Gre) -> Option<u32> {
+    if g.version() != 1 || !g.has(GRE_ACK) { return .None }
+    .Some(std.bytes.load_u32_be(g.raw, g.raw.len() - 4))
+}
+/// How long what it carries is, and which call it belongs to. Only version 1 has them, in its key.
+pub fn Gre.call(g: Gre) -> Option<(u16, u16)> {
+    if g.version() != 1 { return .None }
+    let .Some(key) = g.key() else { return .None }
+    .Some(((key >> 16).to_u16(), (key & 0xffff).to_u16()))
+}
+
+/// A VXLAN header (RFC 7348).
+@derive(Copy)
+pub struct Vxlan { priv raw: [u8] }
+
+pub const VXLAN_SIZE: u64 = 8
+
+pub fn Vxlan.of(b: [u8]) -> Vxlan fails { Fault } {
+    expect_bytes(b, VXLAN_SIZE)?
+    // Without this flag there is no network number, and a receiver drops it.
+    if b[0] & 8 == 0 { fail Fault { why: .Value, at: 0 } }
+    Vxlan { raw: b[..VXLAN_SIZE] }
+}
+
+pub fn Vxlan.flags(v: Vxlan) -> u16 { std.bytes.load_u16_be(v.raw, 0) }
+/// The number of the virtual network.
+pub fn Vxlan.network(v: Vxlan) -> u32 { std.bytes.load_u24_be(v.raw, 4) }
+/// The group that the sender is in, if the group policy extension is used.
+pub fn Vxlan.group(v: Vxlan) -> Option<u16> {
+    if v.raw[0] & 0x80 != 0 { .Some(std.bytes.load_u16_be(v.raw, 2)) } else { .None }
+}
+
+/// A Geneve header with its options (RFC 8926).
+@derive(Copy)
+pub struct Geneve { priv raw: [u8] }
+
+const GENEVE_FIXED: u64 = 8
+
+pub fn Geneve.of(b: [u8]) -> Geneve fails { Fault } {
+    expect_bytes(b, GENEVE_FIXED)?
+    if b[0] >> 6 != 0 { fail Fault { why: .Value, at: 0 } }
+    let size = GENEVE_FIXED + 4 * (b[0] & 63).to_u64()
+    expect_bytes(b, size)?
+    Geneve { raw: b[..size] }
+}
+
+pub fn Geneve.size(g: Geneve) -> u64 { g.raw.len() }
+/// It is for the ends of the tunnel, and not for who is behind them.
+pub fn Geneve.control(g: Geneve) -> bool { g.raw[1] & 0x80 != 0 }
+/// Some option has to be understood, or the packet dropped.
+pub fn Geneve.critical(g: Geneve) -> bool { g.raw[1] & 0x40 != 0 }
+/// What it carries, as an Ethernet type.
+pub fn Geneve.kind(g: Geneve) -> u16 { std.bytes.load_u16_be(g.raw, 2) }
+/// The number of the virtual network.
+pub fn Geneve.network(g: Geneve) -> u32 { std.bytes.load_u24_be(g.raw, 4) }
+pub fn Geneve.options(g: Geneve) -> GeneveOptions { GeneveOptions { raw: g.raw } }
+
+@derive(Copy)
+pub struct GeneveOptions { priv raw: [u8], priv at: u64 = GENEVE_FIXED }
+
+@derive(Copy)
+pub struct GeneveOption {
+    /// Who gives the kind its meaning.
+    pub class: u16
+    /// The highest bit says that it is critical.
+    pub kind: u8
+    pub data: [u8]
+}
+
+pub fn GeneveOptions.next(mut o: GeneveOptions) -> Option<GeneveOption> fails { Fault } {
+    if o.at == o.raw.len() { return .None }
+    let at = o.at
+    // All sizes here are multiples of 4, so the fixed part of an option is always there.
+    let end = at + 4 + 4 * (o.raw[at + 3] & 31).to_u64()
+    if end > o.raw.len() { fail Fault { why: .Short, at: at + 3 } }
+    o.at = end
+    .Some(GeneveOption {
+        class: std.bytes.load_u16_be(o.raw, at), kind: o.raw[at + 2], data: o.raw[at + 4..end]
+    })
+}
+
+/// The number of the virtual network that the layer at `i` is in, from the VXLAN, Geneve or NVGRE
+/// header nearest to it. Different networks can have the same addresses.
+pub fn Tube.network(t: Tube, frame: [u8], i: u64) -> Option<u32> requires i < t.len() {
+    let n = i
+    while n > 0 {
+        n -= 1
+        let kind = t.rows[n].kind
+        if !(kind is .Vxlan || kind is .Geneve || kind is .Gre) { continue }
+        let l = t.layer(n)
+        let b = frame[l.at..l.body]
+        match kind {
+            // Both have the number at the same place.
+            .Vxlan | .Geneve => return .Some(std.bytes.load_u24_be(b, 4))
+            _ => {
+                // NVGRE always carries Ethernet, and has 8 bits for other uses (RFC 7637).
+                let g = Gre.of(b) catch { Fault { .. } => return .None }
+                if g.version() == 0 && g.kind() == ETHERNET_BRIDGED && g.key() is .Some(k) {
+                    return .Some(k >> 8)
+                }
+            }
+        }
+    }
+    t.around
+}

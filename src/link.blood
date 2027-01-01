@@ -37,6 +37,8 @@ pub struct Ethernet { priv raw: [u8] }
 pub const ETHERNET_SIZE: u64 = 14
 /// Above this the field after the addresses is a type, and up to this it is a length.
 pub const ETHERNET_LENGTH_MAX: u16 = 1_500
+/// The type for a whole Ethernet frame inside of something else.
+pub const ETHERNET_BRIDGED: u16 = 0x6558
 
 @inline(always)
 pub fn Ethernet.of(b: [u8]) -> Ethernet fails { Fault } {

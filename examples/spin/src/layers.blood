@@ -28,6 +28,9 @@ fn show_layer(
             put_check(mut out, "udp.checksum.status", tube.check(frame, i))
         }
         .Icmp | .Icmpv6 => show_icmp(mut out, l.kind, b, tube.check(frame, i))?
+        .Mpls | .Gre | .Vxlan | .Geneve => {
+            show_tunnel(mut out, l.kind, b, tube.check(frame, i))?
+        }
         .Dns => show_dns(mut out, centrifuge.Dns.of(b)?)?
     }
 }

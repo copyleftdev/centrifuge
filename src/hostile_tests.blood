@@ -1,11 +1,11 @@
 /// Frames that are damaged at random. Nothing may trap, run on, or point outside of the frame.
 namespace centrifuge.hostile_tests
 
-const ROUNDS: u64 = 300
+const ROUNDS: u64 = 600
 
 /// What was tried, so that no test can pass without trying it.
 @derive(Copy)
-struct Tally { read: u64 = 0, faults: u64 = 0 }
+struct Tally { read: u64 = 0, faults: u64 = 0, inside: u64 = 0 }
 
 /// A generator of numbers that are the same for the same seed (SplitMix64).
 @derive(Copy)
@@ -76,6 +76,59 @@ fn packet(mut d: Dice) -> Vec<u8> {
     out
 }
 
+/// A packet, or every other time one in one or two tunnels, each from Ethernet on.
+fn tunneled(mut d: Dice) -> Vec<u8> {
+    let inner = packet(mut d)
+    for _ in 0..d.below(2) * (1 + d.below(2)) { inner = wrap(mut d, inner) }
+    inner
+}
+
+fn wrap(mut d: Dice, inner: [u8]) -> Vec<u8> {
+    let how = d.below(4)
+    let h: Vec<u8> = []
+    match how {
+        0 => { h.push_bytes([8, 0, 0, 0]); noise(mut h, mut d, 4) }
+        1 => {
+            let words = d.below(6)
+            h.push_bytes([words.to_u8(), 0, 0x65, 0x58])
+            noise(mut h, mut d, 4)
+            let left = words
+            while left > 0 {
+                let n = d.below(left)
+                noise(mut h, mut d, 3)
+                h.push(n.to_u8())
+                noise(mut h, mut d, 4 * n)
+                left -= n + 1
+            }
+        }
+        2 => {
+            let flags = d.below(8)
+            h.push_bytes([(flags << 4).to_u8(), 0, 0x65, 0x58])
+            noise(mut h, mut d, 4 * (flags & 1) + 2 * (flags & 2))
+            if flags & 4 != 0 { h.push_bytes([0, 2, 0, 2, 7, 7, 0, 0, 0, 0]) }
+        }
+        _ => { for i in 0..3 { noise(mut h, mut d, 2); h.push_bytes([(i / 2).to_u8(), 9]) } }
+    }
+    let gre = how == 2
+    let out: Vec<u8> = []
+    noise(mut out, mut d, 12)
+    out.push_bytes([8, 0, 0x45, 0])
+    // Below MPLS there is no Ethernet.
+    let b = if how == 3 { inner[14..] } else { inner }
+    put16(mut out, 20 + (if gre { 0 } else { 8 }) + h.len() + b.len())
+    out.push_bytes([0, 1, 0, 0, 64, if gre { 47 } else { 17 }])
+    noise(mut out, mut d, 10)
+    if !gre {
+        noise(mut out, mut d, 2)
+        put16(mut out, [4789u64, 6081, 0, 6635][how])
+        put16(mut out, 8 + h.len() + b.len())
+        noise(mut out, mut d, 2)
+    }
+    out.push_bytes(h)
+    out.push_bytes(b)
+    out
+}
+
 /// A DNS message with a few records, whose names point all over the place.
 fn message(mut out: Vec<u8>, mut d: Dice) {
     let kinds: [u64; 20] = [
@@ -116,6 +169,7 @@ fn read_all(
 ) fails { centrifuge.Fault } {
     let l = t.layer(i)
     if t.check(b, i) is .Good { n.read += 1 }
+    if t.network(b, i) is .Some(_) { n.inside += 1 }
     match l.kind {
         .Ipv4 => {
             let o = centrifuge.Ipv4.of(l.of(b))?.options()
@@ -123,6 +177,16 @@ fn read_all(
         }
         .HopByHop | .Destination => {
             let o = centrifuge.Ipv6Options.of(l.of(b))?
+            while o.next()? is .Some(_) { n.read += 1 }
+        }
+        .Gre => {
+            let g = centrifuge.Gre.of(l.of(b))?
+            if g.key() is .Some(_) { n.read += 1 }
+            if g.sequence() is .Some(_) { n.read += 1 }
+            if g.acknowledged() is .Some(_) { n.read += 1 }
+        }
+        .Geneve => {
+            let o = centrifuge.Geneve.of(l.of(b))?.options()
             while o.next()? is .Some(_) { n.read += 1 }
         }
         .Tcp => {
@@ -178,7 +242,7 @@ test "damaged frames: layers nest, all can be read, and nothing is allocated" (s
     let n = Tally {}
     let (deep, dns, bad): (u64, u64, u64) = (0, 0, 0)
     for _ in 0..ROUNDS {
-        let b = packet(mut d)
+        let b = tunneled(mut d)
         damage(mut b, mut d)
         spin_all(b, b.len() + d.below(2) * d.below(50), mut t, mut n)
         let (from, to): (u64, u64) = (0, b.len())
@@ -194,6 +258,7 @@ test "damaged frames: layers nest, all can be read, and nothing is allocated" (s
         if t.stop() is .Bad(f) { bad += 1; assert f.at <= b.len() }
     }
     assert deep > ROUNDS / 20 && dns > ROUNDS / 50 && bad > ROUNDS / 50
+    assert n.inside > ROUNDS / 4
     assert n.read > ROUNDS / 4 && n.faults > ROUNDS / 20
 }
 

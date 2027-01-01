@@ -1,0 +1,55 @@
+/// The fields of headers that carry packets of another network.
+namespace centrifuge_spin
+
+fn show_tunnel(
+    mut out: std.bytes.Bytes, kind: centrifuge.Kind, b: [u8], sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    match kind {
+        .Mpls => {
+            let m = centrifuge.Mpls.of(b)?
+            put(mut out, "mpls.label", m.label().to_u64())
+            put(mut out, "mpls.exp", m.class().to_u64())
+            put(mut out, "mpls.bottom", if m.bottom() { 1 } else { 0 })
+            put(mut out, "mpls.ttl", m.ttl().to_u64())
+        }
+        .Gre => show_gre(mut out, centrifuge.Gre.of(b)?, sum)
+        .Vxlan => {
+            let v = centrifuge.Vxlan.of(b)?
+            put_hex(mut out, "vxlan.flags", v.flags().to_u64(), 4)
+            put(mut out, "vxlan.vni", v.network().to_u64())
+            put(mut out, "vxlan.gbp", (v.group() ?? 0).to_u64())
+        }
+        _ => {
+            let g = centrifuge.Geneve.of(b)?
+            put_flag(mut out, "geneve.flags.critical", g.critical())
+            put_hex(mut out, "geneve.proto_type", g.kind().to_u64(), 4)
+            put_hex(mut out, "geneve.vni", g.network().to_u64(), 6)
+            // Wireshark has the length of all of them first, and counts the header of each.
+            put(mut out, "geneve.option.length", g.size() - 8)
+            let options = g.options()
+            while options.next()? is .Some(o) {
+                put_hex(mut out, "geneve.option.class", o.class.to_u64(), 4)
+                put_hex(mut out, "geneve.option.type", o.kind.to_u64(), 2)
+                put(mut out, "geneve.option.length", o.data.len() + 4)
+            }
+        }
+    }
+}
+
+fn show_gre(mut out: std.bytes.Bytes, g: centrifuge.Gre, sum: centrifuge.Check) {
+    put_hex(mut out, "gre.flags_and_version", g.flags().to_u64(), 4)
+    put(mut out, "gre.flags.version", g.version().to_u64())
+    put_hex(mut out, "gre.proto", g.kind().to_u64(), 4)
+    if g.sum() is .Some(x) {
+        put_hex(mut out, "gre.checksum", x.to_u64(), 4)
+        put_check(mut out, "gre.checksum.status", sum)
+    }
+    if g.call() is .Some(c) {
+        put(mut out, "gre.key.payload_length", c.0.to_u64())
+        put(mut out, "gre.key.call_id", c.1.to_u64())
+    } else if g.key() is .Some(k) {
+        put_hex(mut out, "gre.key", k.to_u64(), 8)
+    }
+    if g.sequence() is .Some(n) { put(mut out, "gre.sequence_number", n.to_u64()) }
+    if g.acknowledged() is .Some(n) { put(mut out, "gre.ack_number", n.to_u64()) }
+}
