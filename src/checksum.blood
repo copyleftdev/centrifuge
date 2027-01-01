@@ -1,0 +1,66 @@
+/// The checksum of IP, TCP, UDP and ICMP (RFC 1071).
+///
+/// The sum doesn't depend on the byte order it is added up in, so this adds 32 bits at a time in
+/// the machine's own order, and swaps once at the end.
+namespace centrifuge
+
+const WIDE: u64 = 32
+
+/// The bytes of a sum that is still being added up. Parts before the last must have an even length.
+@derive(Copy)
+pub struct Sum { priv total: u64 = 0 }
+
+priv fn fold(x: u64) -> u64 {
+    let once = (x & 0xffff_ffff) + (x >> 32)
+    let twice = (once & 0xffff) + (once >> 16)
+    let thrice = (twice & 0xffff) + (twice >> 16)
+    (thrice & 0xffff) + (thrice >> 16)
+}
+
+/// Every lane takes two 32-bit numbers a turn, so none can overflow before 2^31 turns.
+priv fn sum_wide(b: [u8], turns: u64) -> u64 {
+    let low = std.simd.u64x4.splat(0xffff_ffff)
+    let down = std.simd.u64x4.splat(32)
+    let acc = std.simd.u64x4.splat(0)
+    for i in 0..turns {
+        let v = std.simd.u64x4.load(b, i * WIDE)
+        acc = std.simd.u64x4.wrapping_add(acc, v & low)
+        acc = std.simd.u64x4.wrapping_add(acc, v >> down)
+    }
+    let total: u64 = 0
+    for x in acc.to_array() { total += fold(x) }
+    total
+}
+
+pub fn Sum.new() -> Sum { Sum {} }
+
+pub fn Sum.add(s: Sum, b: [u8]) -> Sum {
+    let turns = b.len() / WIDE
+    let total = s.total + (if turns > 0 { sum_wide(b, turns) } else { 0 })
+    let at = turns * WIDE
+    while b.len() - at >= 4 {
+        total += std.bytes.load_u32_le(b, at).to_u64()
+        at += 4
+    }
+    if b.len() - at >= 2 {
+        total += std.bytes.load_u16_le(b, at).to_u64()
+        at += 2
+    }
+    if at < b.len() { total += b[at].to_u64() }
+    Sum { total: fold(total) }
+}
+
+/// Adds one 16-bit number.
+pub fn Sum.add_u16(s: Sum, x: u16) -> Sum { Sum { total: s.total + x.swap_bytes().to_u64() } }
+
+/// The checksum to put in a header. It is 0 for bytes that hold their own right checksum.
+pub fn Sum.finish(s: Sum) -> u16 { (~fold(s.total)).to_u16().swap_bytes() }
+
+pub fn checksum(b: [u8]) -> u16 { Sum {}.add(b).finish() }
+
+/// The part of the IP header that TCP, UDP and ICMPv6 also sum. `from` and `to` are both 4 or both
+/// 16 bytes.
+pub fn pseudo_header(from: [u8], to: [u8], protocol: u8, length: u64) -> Sum {
+    let high: u16 = (length >> 16).to_u16()
+    Sum {}.add(from).add(to).add_u16(high).add_u16(length.to_u16()).add_u16(protocol.to_u16())
+}

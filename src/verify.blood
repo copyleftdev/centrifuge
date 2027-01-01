@@ -1,0 +1,86 @@
+/// Whether the checksums over a whole TCP, UDP or ICMP message are right.
+namespace centrifuge
+
+@derive(Copy, Eq, std.Show)
+pub enum Check {
+    Good
+    Bad
+    /// It only covers the addresses and the length, because the sender's network card was still to
+    /// add the rest. Captures on the sending machine are full of these.
+    Started
+    /// The sender left it out, as UDP over IPv4 may.
+    Absent
+    /// It can't be known from this frame, as part of the message isn't in it.
+    Unknown
+}
+
+/// Checks the checksum of the layer at `i`, which `spin` found in this same frame.
+pub fn Tube.check(t: Tube, frame: [u8], i: u64) -> Check requires i < t.len() {
+    let l = t.layer(i)
+    let b = l.of(frame)
+    if l.kind is .Ipv4 { return good(checksum(frame[l.at..l.body]) == 0) }
+    if l.kind is .Udp && std.bytes.load_u16_be(b, 6) == 0 { return .Absent }
+    if l.cut || i == 0 { return .Unknown }
+    match l.kind {
+        .Icmp => good(checksum(b) == 0)
+        .Icmpv6 => t.with_pseudo(frame, i, 58)
+        .Tcp => t.with_pseudo(frame, i, 6)
+        .Udp => t.with_pseudo(frame, i, 17)
+        _ => .Unknown
+    }
+}
+
+priv fn good(ok: bool) -> Check { if ok { .Good } else { .Bad } }
+
+priv fn compare(pseudo: Sum, b: [u8], protocol: u8) -> Check {
+    if pseudo.add(b).finish() == 0 { return .Good }
+    let at: u64 = match protocol {
+        6 => 16
+        17 => 6
+        _ => return .Bad
+    }
+    if std.bytes.load_u16_be(b, at) == ~pseudo.finish() { .Started } else { .Bad }
+}
+
+/// Finds the IP header around the layer at `i`, past the headers that can be between.
+priv fn Tube.with_pseudo(t: Tube, frame: [u8], i: u64, protocol: u8) -> Check {
+    let b = t.layer(i).of(frame)
+    let length = b.len()
+    // A routing header names where the packet ends up, which is what the sender summed.
+    let last: Option<(u64, u64)> = .None
+    let n = i
+    while n > 0 {
+        n -= 1
+        let l = t.layer(n)
+        let h = frame[l.at..l.body]
+        match l.kind {
+            .Ipv4 => {
+                return compare(pseudo_header(h[12..16], h[16..20], protocol, length), b, protocol)
+            }
+            .Ipv6 => {
+                let to = if last is .Some(p) { frame[p.0..p.1] } else { h[24..40] }
+                return compare(pseudo_header(h[8..24], to, protocol, length), b, protocol)
+            }
+            .Routing => {
+                let r = Routing.of(h) catch { Fault { .. } => return .Unknown }
+                if r.left() == 0 { continue }
+                let .Some(p) = final_target(r, l.at) else { return .Unknown }
+                last = .Some(p)
+            }
+            .HopByHop | .Destination | .Fragment | .Auth => {}
+            _ => return .Unknown
+        }
+    }
+    .Unknown
+}
+
+/// Where the address of the last stop is, for the types of routing header that give it.
+priv fn final_target(r: Routing, at: u64) -> Option<(u64, u64)> {
+    if r.size() < 24 { return .None }
+    match r.kind() {
+        0 | 2 => .Some((at + r.size() - 16, at + r.size()))
+        // Segment routing has its list back to front.
+        4 => .Some((at + 8, at + 24))
+        _ => .None
+    }
+}

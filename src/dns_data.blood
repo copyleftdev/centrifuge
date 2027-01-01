@@ -1,0 +1,121 @@
+/// What DNS records say, by their type.
+namespace centrifuge
+
+/// Takes the fields of one record in order, and never more than it has.
+@derive(Copy)
+priv struct Taker { d: Dns, at: u64, end: u64 }
+
+priv fn Taker.need(mut t: Taker, size: u64) -> u64 fails { Fault } {
+    if t.end - t.at < size { fail Fault { why: .Short, at: t.at } }
+    t.at += size
+    t.at - size
+}
+priv fn Taker.u8(mut t: Taker) -> u8 fails { Fault } { let i = t.need(1)?; t.d.raw[i] }
+priv fn Taker.u16(mut t: Taker) -> u16 fails { Fault } {
+    let i = t.need(2)?
+    std.bytes.load_u16_be(t.d.raw, i)
+}
+priv fn Taker.u32(mut t: Taker) -> u32 fails { Fault } {
+    let i = t.need(4)?
+    std.bytes.load_u32_be(t.d.raw, i)
+}
+priv fn Taker.name(mut t: Taker) -> u64 fails { Fault } {
+    let start = t.at
+    let end = t.d.after_name(start)?
+    if end > t.end { fail Fault { why: .Short, at: start } }
+    t.at = end
+    start
+}
+/// Bytes with their length in a byte before them.
+priv fn Taker.text(mut t: Taker) -> Span fails { Fault } {
+    let size = t.u8()?
+    let at = t.need(size.to_u64())?
+    Span { at, end: t.at }
+}
+priv fn Taker.rest(mut t: Taker) -> Span {
+    let at = t.at
+    t.at = t.end
+    Span { at, end: t.end }
+}
+
+/// Where some bytes are. A view from a `Taker` itself couldn't be kept while it goes on.
+@derive(Copy)
+priv struct Span { at: u64, end: u64 }
+
+priv fn Dns.view(d: Dns, s: Span) -> [u8] { d.raw[s.at..s.end] }
+
+priv fn fixed(d: Dns, mut t: Taker, size: u64) -> [u8] fails { Fault } {
+    let at = t.need(size)?
+    d.view(Span { at, end: at + size })
+}
+
+/// Reads what a record says. It fails if the type doesn't allow these bytes, or some are left over.
+pub fn Dns.data(d: Dns, r: Record) -> Data fails { Fault } {
+    let t = Taker { d, at: r.at, end: r.end }
+    // Updates (RFC 2136) use records without data, which then say nothing of their type.
+    if r.at == r.end && r.kind != 41 { return .Other(d.raw[r.at..r.end]) }
+    let data: Data = match r.kind {
+        1 => .Address(fixed(d, mut t, 4)?)
+        28 => .Address(fixed(d, mut t, 16)?)
+        2 | 5 | 12 | 39 => .Name(t.name()?)
+        15 => .Mail { preference: t.u16()?, server: t.name()? }
+        16 | 99 => .Text(Texts { raw: d.view(t.rest()) })
+        33 => .Server {
+            priority: t.u16()?, weight: t.u16()?, port: t.u16()?, target: t.name()?
+        }
+        41 => .Extended(Edns {
+            size: r.class, code: (r.life >> 24).to_u8(), version: (r.life >> 16).to_u8()
+            flags: r.life.to_u16(), options: Pairs { raw: d.view(t.rest()) }
+        })
+        64 | 65 => .Service {
+            priority: t.u16()?, target: t.name()?, parameters: Pairs { raw: d.view(t.rest()) }
+        }
+        44 => .Fingerprint { algorithm: t.u8()?, hash: t.u8()?, print: d.view(t.rest()) }
+        52 | 53 => .Certificate {
+            usage: t.u8()?, selector: t.u8()?, matching: t.u8()?, data: d.view(t.rest())
+        }
+        257 => .Issuer { flags: t.u8()?, tag: d.view(t.text()?), value: d.view(t.rest()) }
+        256 => .Resource { priority: t.u16()?, weight: t.u16()?, target: d.view(t.rest()) }
+        6 | 35 => long(d, mut t, r.kind)?
+        43 | 46 | 47 | 48 | 50 | 59 | 60 => secure(d, mut t, r.kind)?
+        _ => .Other(d.view(t.rest()))
+    }
+    if t.at != t.end { fail Fault { why: .Value, at: t.at } }
+    data
+}
+
+priv fn long(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
+    if kind == 6 {
+        return .Authority {
+            primary: t.name()?, mailbox: t.name()?, serial: t.u32()?, refresh: t.u32()?
+            retry: t.u32()?, expire: t.u32()?, minimum: t.u32()?
+        }
+    }
+    .Naming {
+        order: t.u16()?, preference: t.u16()?, flags: d.view(t.text()?)
+        services: d.view(t.text()?), expression: d.view(t.text()?), replacement: t.name()?
+    }
+}
+
+/// The records of DNSSEC (RFC 4034 and 5155).
+priv fn secure(d: Dns, mut t: Taker, kind: u16) -> Data fails { Fault } {
+    match kind {
+        43 | 59 => .Signer {
+            tag: t.u16()?, algorithm: t.u8()?, digest: t.u8()?, hash: d.view(t.rest())
+        }
+        48 | 60 => .Key {
+            flags: t.u16()?, protocol: t.u8()?, algorithm: t.u8()?, key: d.view(t.rest())
+        }
+        46 => .Signature {
+            covers: t.u16()?, algorithm: t.u8()?, labels: t.u8()?, life: t.u32()?
+            expires: t.u32()?, starts: t.u32()?, tag: t.u16()?, signer: t.name()?
+            signature: d.view(t.rest())
+        }
+        47 => .NextName { next: t.name()?, kinds: Kinds { raw: d.view(t.rest()) } }
+        _ => .NextHash {
+            hash: t.u8()?, flags: t.u8()?, rounds: t.u16()?, salt: d.view(t.text()?)
+            next: d.view(t.text()?)
+            kinds: Kinds { raw: d.view(t.rest()) }
+        }
+    }
+}

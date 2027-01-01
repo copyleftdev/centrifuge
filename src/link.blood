@@ -1,0 +1,167 @@
+/// What a frame starts with: Ethernet, VLAN tags, LLC, and the headers that captures use instead.
+namespace centrifuge
+
+/// How the first bytes of a frame are to be read.
+@derive(Copy, Eq, std.Show)
+pub enum Link {
+    Ethernet
+    /// BSD loopback: 4 bytes of address family in the byte order of the machine that captured it.
+    Null
+    /// OpenBSD loopback: the same in network byte order.
+    Loop
+    /// No header. The version in the first byte says which IP it is.
+    Raw
+    /// Linux "cooked" captures, from `tcpdump -i any`.
+    Cooked
+    Cooked2
+    Other(u32)
+}
+
+/// From the number a capture file has for it. See https://www.tcpdump.org/linktypes.html.
+pub fn Link.of(number: u32) -> Link {
+    match number {
+        0 => .Null
+        1 => .Ethernet
+        12 | 14 | 101 | 228 | 229 => .Raw
+        108 => .Loop
+        113 => .Cooked
+        276 => .Cooked2
+        _ => .Other(number)
+    }
+}
+
+/// An Ethernet header. Everything after it is up to `kind`.
+@derive(Copy)
+pub struct Ethernet { priv raw: [u8] }
+
+pub const ETHERNET_SIZE: u64 = 14
+/// Above this the field after the addresses is a type, and up to this it is a length.
+pub const ETHERNET_LENGTH_MAX: u16 = 1_500
+
+@inline(always)
+pub fn Ethernet.of(b: [u8]) -> Ethernet fails { Fault } {
+    expect_bytes(b, ETHERNET_SIZE)?
+    Ethernet { raw: b[..ETHERNET_SIZE] }
+}
+
+pub fn Ethernet.target(e: Ethernet) -> [u8] { e.raw[0..6] }
+pub fn Ethernet.source(e: Ethernet) -> [u8] { e.raw[6..12] }
+pub fn Ethernet.kind(e: Ethernet) -> u16 { std.bytes.load_u16_be(e.raw, 12) }
+
+/// One VLAN tag (802.1Q or 802.1ad), from after the type that announced it.
+@derive(Copy)
+pub struct Vlan { priv raw: [u8] }
+
+pub const VLAN_SIZE: u64 = 4
+
+pub fn Vlan.of(b: [u8]) -> Vlan fails { Fault } {
+    expect_bytes(b, VLAN_SIZE)?
+    Vlan { raw: b[..VLAN_SIZE] }
+}
+
+pub fn Vlan.priority(v: Vlan) -> u8 { v.raw[0] >> 5 }
+pub fn Vlan.may_drop(v: Vlan) -> bool { v.raw[0] & 16 != 0 }
+pub fn Vlan.id(v: Vlan) -> u16 { std.bytes.load_u16_be(v.raw, 0) & 0x0fff }
+pub fn Vlan.kind(v: Vlan) -> u16 { std.bytes.load_u16_be(v.raw, 2) }
+
+/// An 802.2 LLC header, with the SNAP part if there is one.
+@derive(Copy)
+pub struct Llc { priv raw: [u8] }
+
+const SNAP_SIZE: u64 = 8
+
+pub fn Llc.of(b: [u8]) -> Llc fails { Fault } {
+    expect_bytes(b, 3)?
+    // Unnumbered frames have one byte of control, and the others two.
+    let size: u64 = if b[2] & 3 == 3 { 3 } else { 4 }
+    if b[0] == 0xaa && b[1] == 0xaa && b[2] == 3 { size = SNAP_SIZE }
+    expect_bytes(b, size)?
+    Llc { raw: b[..size] }
+}
+
+pub fn Llc.size(l: Llc) -> u64 { l.raw.len() }
+pub fn Llc.target(l: Llc) -> u8 { l.raw[0] }
+pub fn Llc.source(l: Llc) -> u8 { l.raw[1] }
+pub fn Llc.control(l: Llc) -> u16 {
+    if l.raw.len() == 4 { std.bytes.load_u16_le(l.raw, 2) } else { l.raw[2].to_u16() }
+}
+
+/// Who gives the SNAP type its meaning, and the type. Nobody (0) means that it is an Ethernet type.
+pub fn Llc.snap(l: Llc) -> Option<(u32, u16)> {
+    if l.raw.len() != SNAP_SIZE { return .None }
+    .Some((std.bytes.load_u24_be(l.raw, 3), std.bytes.load_u16_be(l.raw, 6)))
+}
+
+/// The header of a Linux cooked capture, of either version.
+@derive(Copy)
+pub struct Cooked { priv raw: [u8] }
+
+pub const COOKED_SIZE: u64 = 16
+pub const COOKED2_SIZE: u64 = 20
+
+pub fn Cooked.of(b: [u8]) -> Cooked fails { Fault } {
+    expect_bytes(b, COOKED_SIZE)?
+    Cooked { raw: b[..COOKED_SIZE] }
+}
+
+pub fn Cooked.of2(b: [u8]) -> Cooked fails { Fault } {
+    expect_bytes(b, COOKED2_SIZE)?
+    Cooked { raw: b[..COOKED2_SIZE] }
+}
+
+priv fn Cooked.second(c: Cooked) -> bool { c.raw.len() == COOKED2_SIZE }
+
+pub fn Cooked.kind(c: Cooked) -> u16 {
+    std.bytes.load_u16_be(c.raw, if c.second() { 0 } else { 14 })
+}
+/// Whether it was to us (0), to everybody (1), to a group (2), to somebody else (3) or from us (4).
+pub fn Cooked.direction(c: Cooked) -> u16 {
+    if c.second() { c.raw[10].to_u16() } else { std.bytes.load_u16_be(c.raw, 0) }
+}
+/// The type of the device, as ARP numbers them.
+pub fn Cooked.device(c: Cooked) -> u16 {
+    std.bytes.load_u16_be(c.raw, if c.second() { 8 } else { 2 })
+}
+/// The address of the sender. At most 8 bytes of a longer one were kept.
+pub fn Cooked.source(c: Cooked) -> [u8] {
+    let (at, said): (u64, u64) = if c.second() {
+        (12, c.raw[11].to_u64())
+    } else {
+        (6, std.bytes.load_u16_be(c.raw, 4).to_u64())
+    }
+    c.raw[at..at + std.num.min(said, 8)]
+}
+
+/// An ARP packet for any kind of address.
+@derive(Copy)
+pub struct Arp { priv raw: [u8], priv hard: u64, priv soft: u64 }
+
+const ARP_FIXED: u64 = 8
+/// ATM puts other things in the same places (RFC 2225).
+const ARP_ATM: u16 = 19
+
+pub fn Arp.of(b: [u8]) -> Arp fails { Fault } {
+    expect_bytes(b, ARP_FIXED)?
+    if std.bytes.load_u16_be(b, 0) == ARP_ATM { fail Fault { why: .Value, at: 0 } }
+    let hard = b[4].to_u64()
+    let soft = b[5].to_u64()
+    let size = ARP_FIXED + 2 * (hard + soft)
+    expect_bytes(b, size)?
+    Arp { raw: b[..size], hard, soft }
+}
+
+pub fn Arp.size(a: Arp) -> u64 { a.raw.len() }
+pub fn Arp.hardware(a: Arp) -> u16 { std.bytes.load_u16_be(a.raw, 0) }
+pub fn Arp.protocol(a: Arp) -> u16 { std.bytes.load_u16_be(a.raw, 2) }
+/// 1 asks, and 2 answers.
+pub fn Arp.operation(a: Arp) -> u16 { std.bytes.load_u16_be(a.raw, 6) }
+pub fn Arp.sender_hardware(a: Arp) -> [u8] { a.raw[ARP_FIXED..ARP_FIXED + a.hard] }
+pub fn Arp.sender(a: Arp) -> [u8] {
+    let at = ARP_FIXED + a.hard
+    a.raw[at..at + a.soft]
+}
+pub fn Arp.target_hardware(a: Arp) -> [u8] {
+    let at = ARP_FIXED + a.hard + a.soft
+    a.raw[at..at + a.hard]
+}
+pub fn Arp.target(a: Arp) -> [u8] { a.raw[a.raw.len() - a.soft..] }

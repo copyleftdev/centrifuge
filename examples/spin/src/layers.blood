@@ -1,0 +1,215 @@
+/// The fields of every kind of layer but DNS.
+namespace centrifuge_spin
+
+fn show_layer(
+    mut out: std.bytes.Bytes, tube: centrifuge.Tube, frame: [u8], i: u64
+) fails { centrifuge.Fault } {
+    let l = tube.layer(i)
+    let b = l.of(frame)
+    out.push_str("\tlayer=${l.kind}")
+    match l.kind {
+        .Ethernet | .Vlan | .Llc | .Arp | .Null | .Cooked | .Cooked2 => {
+            show_link(mut out, l.kind, b)?
+        }
+        .Ipv4 => show_ipv4(mut out, centrifuge.Ipv4.of(b)?, tube.check(frame, i))?
+        .Ipv6 => show_ipv6(mut out, centrifuge.Ipv6.of(b)?)
+        .HopByHop | .Destination | .Routing | .Fragment | .Auth => {
+            show_between(mut out, l.kind, b)?
+        }
+        .Tcp => {
+            show_tcp(mut out, centrifuge.Tcp.of(b)?, tube.check(frame, i))?
+        }
+        .Udp => {
+            let u = centrifuge.Udp.of(b)?
+            put(mut out, "udp.srcport", u.source().to_u64())
+            put(mut out, "udp.dstport", u.target().to_u64())
+            put(mut out, "udp.length", u.length().to_u64())
+            put_hex(mut out, "udp.checksum", u.sum().to_u64(), 4)
+            put_check(mut out, "udp.checksum.status", tube.check(frame, i))
+        }
+        .Icmp | .Icmpv6 => show_icmp(mut out, l.kind, b, tube.check(frame, i))?
+        .Dns => show_dns(mut out, centrifuge.Dns.of(b)?)?
+    }
+}
+
+fn show_link(
+    mut out: std.bytes.Bytes, kind: centrifuge.Kind, b: [u8]
+) fails { centrifuge.Fault } {
+    match kind {
+        .Ethernet => {
+            let e = centrifuge.Ethernet.of(b)?
+            put_mac(mut out, "eth.dst", e.target())
+            put_mac(mut out, "eth.src", e.source())
+            if e.kind() > 1_500 { put_hex(mut out, "eth.type", e.kind().to_u64(), 4) }
+        }
+        .Vlan => {
+            let v = centrifuge.Vlan.of(b)?
+            put(mut out, "vlan.priority", v.priority().to_u64())
+            put_flag(mut out, "vlan.dei", v.may_drop())
+            put(mut out, "vlan.id", v.id().to_u64())
+            if v.kind() > 1_500 { put_hex(mut out, "vlan.etype", v.kind().to_u64(), 4) }
+        }
+        .Llc => {
+            let c = centrifuge.Llc.of(b)?
+            put_hex(mut out, "llc.dsap", c.target().to_u64(), 2)
+            put_hex(mut out, "llc.ssap", c.source().to_u64(), 2)
+        }
+        .Arp => show_arp(mut out, centrifuge.Arp.of(b)?)
+        .Cooked => {
+            let c = centrifuge.Cooked.of(b)?
+            put(mut out, "sll.pkttype", c.direction().to_u64())
+            put(mut out, "sll.hatype", c.device().to_u64())
+        }
+        .Cooked2 => {
+            let c = centrifuge.Cooked.of2(b)?
+            put(mut out, "sll.pkttype", c.direction().to_u64())
+            put(mut out, "sll.hatype", c.device().to_u64())
+        }
+        _ => {}
+    }
+}
+
+fn show_arp(mut out: std.bytes.Bytes, a: centrifuge.Arp) {
+    put(mut out, "arp.hw.type", a.hardware().to_u64())
+    put_hex(mut out, "arp.proto.type", a.protocol().to_u64(), 4)
+    put(mut out, "arp.opcode", a.operation().to_u64())
+    if a.sender_hardware().len() == 6 && a.hardware() == 1 {
+        put_mac(mut out, "arp.src.hw_mac", a.sender_hardware())
+        put_mac(mut out, "arp.dst.hw_mac", a.target_hardware())
+    }
+    if a.sender().len() == 4 && a.protocol() == 0x0800 {
+        put_ip(mut out, "arp.src.proto_ipv4", a.sender())
+        put_ip(mut out, "arp.dst.proto_ipv4", a.target())
+    }
+}
+
+fn show_ipv4(
+    mut out: std.bytes.Bytes, p: centrifuge.Ipv4, sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    put(mut out, "ip.hdr_len", p.size())
+    put(mut out, "ip.dsfield.dscp", p.services().to_u64())
+    put(mut out, "ip.dsfield.ecn", p.congestion().to_u64())
+    put(mut out, "ip.len", p.length().to_u64())
+    put_hex(mut out, "ip.id", p.id().to_u64(), 4)
+    put_flag(mut out, "ip.flags.rb", p.reserved())
+    put_flag(mut out, "ip.flags.df", p.whole_only())
+    put_flag(mut out, "ip.flags.mf", p.more())
+    put(mut out, "ip.frag_offset", p.offset() / 8)
+    put(mut out, "ip.ttl", p.hops().to_u64())
+    put(mut out, "ip.proto", p.protocol().to_u64())
+    put_hex(mut out, "ip.checksum", p.sum().to_u64(), 4)
+    put_check(mut out, "ip.checksum.status", sum)
+    put_ip(mut out, "ip.src", p.source())
+    put_ip(mut out, "ip.dst", p.target())
+    let options = p.options()
+    while options.next()? is .Some(o) {
+        put(mut out, "ip.opt.type", match o {
+            .Nop => 1
+            .Record { .. } => 7
+            .Route { strict, .. } => if strict { 137 } else { 131 }
+            .Times { .. } => 68
+            .Alert(_) => 148
+            .Other { kind, .. } => kind.to_u64()
+        })
+    }
+}
+
+fn show_ipv6(mut out: std.bytes.Bytes, p: centrifuge.Ipv6) {
+    put(mut out, "ipv6.tclass.dscp", p.services().to_u64())
+    put(mut out, "ipv6.tclass.ecn", p.congestion().to_u64())
+    put_hex(mut out, "ipv6.flow", p.flow().to_u64(), 6)
+    put(mut out, "ipv6.plen", p.length().to_u64())
+    put(mut out, "ipv6.nxt", p.next().to_u64())
+    put(mut out, "ipv6.hlim", p.hops().to_u64())
+    put_ip(mut out, "ipv6.src", p.source())
+    put_ip(mut out, "ipv6.dst", p.target())
+}
+
+fn show_between(
+    mut out: std.bytes.Bytes, kind: centrifuge.Kind, b: [u8]
+) fails { centrifuge.Fault } {
+    match kind {
+        .Routing => {
+            let r = centrifuge.Routing.of(b)?
+            put(mut out, "ipv6.routing.type", r.kind().to_u64())
+            put(mut out, "ipv6.routing.segleft", r.left().to_u64())
+        }
+        .Fragment => {
+            let f = centrifuge.Fragment.of(b)?
+            put(mut out, "ipv6.fraghdr.offset", f.offset())
+            put_flag(mut out, "ipv6.fraghdr.more", f.more())
+            put_hex(mut out, "ipv6.fraghdr.ident", f.id().to_u64(), 8)
+        }
+        .Auth => {
+            let a = centrifuge.Auth.of(b)?
+            put_hex(mut out, "ah.spi", a.parameters().to_u64(), 8)
+            put(mut out, "ah.sequence", a.sequence().to_u64())
+        }
+        _ => {
+            let options = centrifuge.Ipv6Options.of(b)?
+            while options.next()? is .Some(o) {
+                put_hex(mut out, "ipv6.opt.type", match o {
+                    .Pad(n) => if n == 1 { 0 } else { 1 }
+                    .Alert(_) => 5
+                    .Jumbo(_) => 0xc2
+                    .Other { kind: k, .. } => k.to_u64()
+                }, 2)
+            }
+        }
+    }
+}
+
+fn show_tcp(
+    mut out: std.bytes.Bytes, t: centrifuge.Tcp, sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    put(mut out, "tcp.srcport", t.source().to_u64())
+    put(mut out, "tcp.dstport", t.target().to_u64())
+    put(mut out, "tcp.seq_raw", t.sequence().to_u64())
+    put(mut out, "tcp.ack_raw", t.acknowledged().to_u64())
+    put(mut out, "tcp.hdr_len", t.size())
+    put_hex(mut out, "tcp.flags", t.flags().to_u64(), 4)
+    put(mut out, "tcp.window_size_value", t.window().to_u64())
+    put_hex(mut out, "tcp.checksum", t.sum().to_u64(), 4)
+    put_check(mut out, "tcp.checksum.status", sum)
+    put(mut out, "tcp.urgent_pointer", t.urgent().to_u64())
+    let options = t.options()
+    while options.next()? is .Some(o) {
+        match o {
+            .Largest(n) => put(mut out, "tcp.options.mss_val", n.to_u64())
+            .Scale(n) => put(mut out, "tcp.options.wscale.shift", n.to_u64())
+            .Times { value, echo } => {
+                put(mut out, "tcp.options.timestamp.tsval", value.to_u64())
+                put(mut out, "tcp.options.timestamp.tsecr", echo.to_u64())
+            }
+            .Selective(pairs) => for i in 0..pairs.len() / 8 {
+                let from = std.bytes.load_u32_be(pairs, 8 * i)
+                put(mut out, "tcp.options.sack_le", from.to_u64())
+                let to = std.bytes.load_u32_be(pairs, 8 * i + 4)
+                put(mut out, "tcp.options.sack_re", to.to_u64())
+            }
+            _ => {}
+        }
+    }
+}
+
+fn show_icmp(
+    mut out: std.bytes.Bytes, kind: centrifuge.Kind, b: [u8], sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    let i = centrifuge.Icmp.of(b)?
+    let old = kind is .Icmp
+    let name = if old { "icmp" } else { "icmpv6" }
+    put(mut out, "$name.type", i.kind().to_u64())
+    put(mut out, "$name.code", i.code().to_u64())
+    put_hex(mut out, "$name.checksum", i.sum().to_u64(), 4)
+    put_check(mut out, "$name.checksum.status", sum)
+    if old && (i.kind() == 0 || i.kind() == 8) {
+        put(mut out, "icmp.ident", i.id().to_u64())
+        put(mut out, "icmp.seq", i.sequence().to_u64())
+    }
+    let extended = i.kind() == 160 || i.kind() == 161
+    if !old && (i.kind() == 128 || i.kind() == 129 || extended) {
+        put_hex(mut out, "icmpv6.echo.identifier", i.id().to_u64(), 4)
+        if extended { return }
+        put(mut out, "icmpv6.echo.sequence_number", i.sequence().to_u64())
+    }
+}

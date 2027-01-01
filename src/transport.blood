@@ -1,0 +1,137 @@
+/// TCP, UDP, and ICMP for both versions of IP.
+namespace centrifuge
+
+/// A TCP header with its options.
+@derive(Copy)
+pub struct Tcp { priv raw: [u8] }
+
+pub const TCP_SIZE: u64 = 20
+
+@inline(always)
+pub fn Tcp.of(b: [u8]) -> Tcp fails { Fault } {
+    expect_bytes(b, TCP_SIZE)?
+    let size = (b[12] >> 4).to_u64() * 4
+    if size < TCP_SIZE { fail Fault { why: .Value, at: 12 } }
+    expect_bytes(b, size)?
+    Tcp { raw: b[..size] }
+}
+
+pub fn Tcp.size(t: Tcp) -> u64 { t.raw.len() }
+pub fn Tcp.source(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 0) }
+pub fn Tcp.target(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 2) }
+pub fn Tcp.sequence(t: Tcp) -> u32 { std.bytes.load_u32_be(t.raw, 4) }
+pub fn Tcp.acknowledged(t: Tcp) -> u32 { std.bytes.load_u32_be(t.raw, 8) }
+/// All 12 bits after the header's length, from the reserved ones down to FIN.
+pub fn Tcp.flags(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 12) & 0x0fff }
+pub fn Tcp.fin(t: Tcp) -> bool { t.raw[13] & 1 != 0 }
+pub fn Tcp.syn(t: Tcp) -> bool { t.raw[13] & 2 != 0 }
+pub fn Tcp.rst(t: Tcp) -> bool { t.raw[13] & 4 != 0 }
+pub fn Tcp.psh(t: Tcp) -> bool { t.raw[13] & 8 != 0 }
+pub fn Tcp.ack(t: Tcp) -> bool { t.raw[13] & 16 != 0 }
+pub fn Tcp.urg(t: Tcp) -> bool { t.raw[13] & 32 != 0 }
+/// As sent, without the scale that the two ends agreed on in their first packets.
+pub fn Tcp.window(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 14) }
+pub fn Tcp.sum(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 16) }
+pub fn Tcp.urgent(t: Tcp) -> u16 { std.bytes.load_u16_be(t.raw, 18) }
+pub fn Tcp.options(t: Tcp) -> TcpOptions { TcpOptions { raw: t.raw } }
+
+/// Goes through the options of a TCP header.
+@derive(Copy)
+pub struct TcpOptions { priv raw: [u8], priv at: u64 = TCP_SIZE }
+
+@derive(Copy)
+pub enum TcpOption {
+    Nop
+    /// The largest segment that the sender takes.
+    Largest(u16)
+    /// How far to shift the window.
+    Scale(u8)
+    SelectiveOk
+    /// Pairs of 32-bit numbers: where what arrived starts, and the first byte after it.
+    Selective([u8])
+    Times { value: u32, echo: u32 }
+    Md5([u8])
+    Authentication { key: u8, next: u8, proof: [u8] }
+    Multipath([u8])
+    /// The cookie of TCP Fast Open. Without one, this asks for it.
+    FastOpen([u8])
+    Other { kind: u8, data: [u8] }
+}
+
+/// The next one, or nothing after the last.
+pub fn TcpOptions.next(mut o: TcpOptions) -> Option<TcpOption> fails { Fault } {
+    if o.at >= o.raw.len() || o.raw[o.at] == 0 { return .None }
+    let kind = o.raw[o.at]
+    if kind == 1 { o.at += 1; return .Some(.Nop) }
+    let start = o.at
+    let data = option_data(o.raw, start)?
+    o.at += data.len() + 2
+    let n = data.len()
+    match kind {
+        2 if n == 2 => .Some(.Largest(std.bytes.load_u16_be(data, 0)))
+        3 if n == 1 => .Some(.Scale(data[0]))
+        4 if n == 0 => .Some(.SelectiveOk)
+        5 if n > 0 && n % 8 == 0 => .Some(.Selective(data))
+        8 if n == 8 => .Some(.Times {
+            value: std.bytes.load_u32_be(data, 0), echo: std.bytes.load_u32_be(data, 4)
+        })
+        19 if n == 16 => .Some(.Md5(data))
+        29 if n >= 2 => .Some(.Authentication { key: data[0], next: data[1], proof: data[2..] })
+        30 if n >= 1 => .Some(.Multipath(data))
+        34 => .Some(.FastOpen(data))
+        2 | 3 | 4 | 5 | 8 | 19 | 29 | 30 => fail Fault { why: .Value, at: start + 1 }
+        _ => .Some(.Other { kind, data })
+    }
+}
+
+@derive(Copy)
+pub struct Udp { priv raw: [u8] }
+
+pub const UDP_SIZE: u64 = 8
+
+@inline(always)
+pub fn Udp.of(b: [u8]) -> Udp fails { Fault } {
+    expect_bytes(b, UDP_SIZE)?
+    let length = std.bytes.load_u16_be(b, 4).to_u64()
+    if length != 0 && length < UDP_SIZE { fail Fault { why: .Value, at: 4 } }
+    Udp { raw: b[..UDP_SIZE] }
+}
+
+pub fn Udp.source(u: Udp) -> u16 { std.bytes.load_u16_be(u.raw, 0) }
+pub fn Udp.target(u: Udp) -> u16 { std.bytes.load_u16_be(u.raw, 2) }
+/// Header and payload. 0 if it is too long to say here (RFC 2675).
+pub fn Udp.length(u: Udp) -> u16 { std.bytes.load_u16_be(u.raw, 4) }
+/// 0 if the sender didn't make one, which only IPv4 allows in general.
+pub fn Udp.sum(u: Udp) -> u16 { std.bytes.load_u16_be(u.raw, 6) }
+
+/// The header that every ICMP message has, for either version of IP.
+@derive(Copy)
+pub struct Icmp { priv raw: [u8] }
+
+pub const ICMP_SIZE: u64 = 8
+
+pub fn Icmp.of(b: [u8]) -> Icmp fails { Fault } {
+    expect_bytes(b, ICMP_SIZE)?
+    Icmp { raw: b[..ICMP_SIZE] }
+}
+
+pub fn Icmp.kind(i: Icmp) -> u8 { i.raw[0] }
+pub fn Icmp.code(i: Icmp) -> u8 { i.raw[1] }
+pub fn Icmp.sum(i: Icmp) -> u16 { std.bytes.load_u16_be(i.raw, 2) }
+/// Of an echo or its reply: which conversation it is part of.
+pub fn Icmp.id(i: Icmp) -> u16 { std.bytes.load_u16_be(i.raw, 4) }
+/// Of an echo or its reply: its number in the conversation.
+pub fn Icmp.sequence(i: Icmp) -> u16 { std.bytes.load_u16_be(i.raw, 6) }
+/// The 4 bytes before the payload as one number: a router's address, or the largest size for IPv6.
+pub fn Icmp.word(i: Icmp) -> u32 { std.bytes.load_u32_be(i.raw, 4) }
+/// Of "too long, and may not be cut" for IPv4: the largest size that the next link takes.
+pub fn Icmp.next_size(i: Icmp) -> u16 { std.bytes.load_u16_be(i.raw, 6) }
+
+/// Whether the payload is the start of the packet that this message is about.
+pub fn Icmp.quotes(i: Icmp, version: u64) -> bool {
+    if version == 6 { return i.kind() >= 1 && i.kind() <= 4 }
+    match i.kind() {
+        3 | 4 | 5 | 11 | 12 => true
+        _ => false
+    }
+}

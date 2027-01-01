@@ -1,0 +1,378 @@
+/// Goes through a frame from the outside in, and notes where every layer starts and ends.
+namespace centrifuge
+
+/// More layers than this are never sent for a good reason.
+pub const LAYERS_MAX: u64 = 24
+
+@derive(Copy, Eq, std.Show)
+pub enum Kind {
+    Null
+    Cooked
+    Cooked2
+    Ethernet
+    Vlan
+    Llc
+    Arp
+    Ipv4
+    Ipv6
+    HopByHop
+    Destination
+    Routing
+    Fragment
+    Auth
+    Icmp
+    Icmpv6
+    Tcp
+    Udp
+    Dns
+}
+
+/// Where a layer is in the frame: its header from `at`, and what it carries from `body` to `end`.
+/// What comes after `end` belongs to a layer further out, like the padding of a short frame.
+@derive(Copy, Eq, std.Show)
+pub struct Layer {
+    pub kind: Kind
+    pub at: u64
+    pub body: u64
+    pub end: u64
+    /// It says that it is longer than the bytes that are here.
+    pub cut: bool = false
+}
+
+/// Why there are no more layers.
+@derive(Copy, Eq, std.Show)
+pub enum Stop {
+    /// The last layer carries nothing.
+    End
+    /// The last layer carries data, and nothing says what kind.
+    Data
+    /// The last layer gives a number for what it carries that isn't known here.
+    Unknown(u64)
+    /// The last layer carries a later piece of a packet, which has no header of its own.
+    Fragment
+    /// The next layer is a message that goes on in another TCP segment.
+    Partial
+    /// The next header isn't all here, because the bytes of the layer around it aren't.
+    Cut
+    /// The next header is wrong at this place in the frame.
+    Bad(Fault)
+    /// There were more than `LAYERS_MAX` layers.
+    Deep
+}
+
+/// A layer in 16 bytes, so that noting one is two writes.
+@derive(Copy)
+priv struct Row { at: u32 = 0, body: u32 = 0, end: u32 = 0, kind: Kind = .Null, cut: bool = false }
+
+/// The layers of one frame. Use it again for the next: it never allocates.
+pub struct Tube {
+    priv rows: [Row; 24] = [Row {}; 24]
+    priv count: u64 = 0
+    priv stop: Stop = .End
+}
+
+pub fn Tube.new() -> Tube { Tube {} }
+pub fn Tube.len(t: Tube) -> u64 { t.count }
+pub fn Tube.stop(t: Tube) -> Stop { t.stop }
+
+/// The layer at `i`, from the outside in.
+pub fn Tube.layer(t: Tube, i: u64) -> Layer requires i < t.len() {
+    let r = t.rows[i]
+    Layer {
+        kind: r.kind, at: r.at.to_u64(), body: r.body.to_u64(), end: r.end.to_u64(), cut: r.cut
+    }
+}
+
+/// The outermost layer of this kind.
+pub fn Tube.find(t: Tube, kind: Kind) -> Option<Layer> {
+    for i in 0..t.count { if t.rows[i].kind == kind { return .Some(t.layer(i)) } }
+    .None
+}
+
+/// The bytes of a layer, header and all.
+pub fn Layer.of(l: Layer, frame: [u8]) -> [u8] { frame[l.at..l.end] }
+/// The bytes that a layer carries.
+pub fn Layer.payload(l: Layer, frame: [u8]) -> [u8] { frame[l.body..l.end] }
+
+/// What comes after a layer, small enough for one register. `number` belongs to `Unknown`.
+@derive(Copy)
+priv struct Next { kind: Kind = .Null, why: Halt = .No, number: u32 = 0 }
+
+@derive(Copy, Eq)
+priv enum Halt { No, End, Data, Unknown, Fragment, Partial }
+
+priv fn Next.stop(n: Next) -> Stop {
+    match n.why {
+        .End => .End
+        .Data => .Data
+        .Unknown => .Unknown(n.number.to_u64())
+        .Fragment => .Fragment
+        .Partial => .Partial
+        .No => .Deep
+    }
+}
+
+@inline(always)
+priv fn go(kind: Kind) -> Next { Next { kind } }
+@inline(always)
+priv fn halt(why: Halt) -> Next { Next { why } }
+priv fn unknown(number: u32) -> Next { Next { why: .Unknown, number } }
+
+/// Separates `frame` into layers. `wire` is how long it was before the capture cut it, if it did.
+///
+/// The small functions on this path are forced inline, which makes it a sixth faster. Measure with
+/// `examples/bench` before changing that.
+pub fn spin(
+    frame: [u8], wire: u64, link: Link, mut tube: Tube
+) requires frame.len() <= 0xffff_ffff {
+    tube.count = 0
+    let next = outermost(frame, link)
+    let at: u64 = 0
+    let end = frame.len()
+    let cut = wire > end
+    for _ in 0..LAYERS_MAX {
+        if !(next.why is .No) { break }
+        let kind = next.kind
+        let l = Layer { kind, at, body: at, end, cut }
+        next = step(frame, mut l) catch {
+            Fault { why, at: inner } => {
+                let fault = Fault { why, at: at + inner }
+                tube.stop = if why is .Short && cut { .Cut } else { .Bad(fault) }
+                return
+            }
+        }
+        tube.rows[tube.count] = Row {
+            at: l.at.to_u32(), body: l.body.to_u32(), end: l.end.to_u32(), kind, cut: l.cut
+        }
+        tube.count += 1
+        at = l.body
+        end = l.end
+        cut = l.cut
+    }
+    tube.stop = next.stop()
+}
+
+priv fn outermost(frame: [u8], link: Link) -> Next {
+    match link {
+        .Ethernet => go(.Ethernet)
+        .Null | .Loop => go(.Null)
+        .Cooked => go(.Cooked)
+        .Cooked2 => go(.Cooked2)
+        .Raw => by_version(frame, 0)
+        .Other(number) => unknown(number)
+    }
+}
+
+priv fn by_version(frame: [u8], at: u64) -> Next {
+    if at >= frame.len() { return halt(.End) }
+    match frame[at] >> 4 {
+        4 => go(.Ipv4)
+        6 => go(.Ipv6)
+        v => unknown(v.to_u32())
+    }
+}
+
+/// Ends the layer where it says it ends, or notes that not all of it is here.
+@inline(always)
+priv fn Layer.limit(mut l: Layer, size: u64) {
+    l.cut = size > l.end - l.at
+    if !l.cut { l.end = l.at + size }
+}
+
+@inline(always)
+priv fn step(frame: [u8], mut l: Layer) -> Next fails { Fault } {
+    let b = frame[l.at..l.end]
+    match l.kind {
+        .Null | .Cooked | .Cooked2 | .Ethernet | .Vlan | .Llc | .Arp => step_link(b, mut l)?
+        .Ipv4 | .Ipv6 => step_ip(b, mut l)?
+        .HopByHop | .Destination | .Routing | .Fragment | .Auth => step_between(b, mut l)?
+        .Icmp | .Icmpv6 | .Tcp | .Udp => step_transport(b, mut l)?
+        .Dns => { let d = Dns.of(b)?; l.body += d.fixed_size(); halt(.End) }
+    }
+}
+
+@inline(always)
+priv fn step_link(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    match l.kind {
+        .Ethernet => {
+            let kind = Ethernet.of(b)?.kind()
+            l.body += ETHERNET_SIZE
+            if kind > ETHERNET_LENGTH_MAX { return by_type(kind) }
+            l.limit(ETHERNET_SIZE + kind.to_u64())
+            by_length(b, ETHERNET_SIZE)
+        }
+        .Vlan => {
+            let kind = Vlan.of(b)?.kind()
+            l.body += VLAN_SIZE
+            if kind > ETHERNET_LENGTH_MAX { return by_type(kind) }
+            l.limit(VLAN_SIZE + kind.to_u64())
+            by_length(b, VLAN_SIZE)
+        }
+        .Llc => {
+            let c = Llc.of(b)?
+            l.body += c.size()
+            if c.snap() is .Some(s) {
+                // Nobody, or the bridges of 802.1H, which mean the same types.
+                if s.0 == 0 || s.0 == 0xf8 { return by_type(s.1) }
+                return unknown(s.1.to_u32())
+            }
+            if c.target() == 6 && c.control() & 0xef == 3 { return go(.Ipv4) }
+            unknown(c.target().to_u32())
+        }
+        .Arp => { l.body += Arp.of(b)?.size(); l.end = l.body; halt(.End) }
+        .Null => {
+            expect_bytes(b, 4)?
+            l.body += 4
+            by_family(b)
+        }
+        .Cooked => { let c = Cooked.of(b)?; l.body += COOKED_SIZE; by_cooked(c) }
+        _ => { let c = Cooked.of2(b)?; l.body += COOKED2_SIZE; by_cooked(c) }
+    }
+}
+
+/// The systems that write these numbers don't agree on IPv6, nor on the byte order.
+priv fn by_family(b: [u8]) -> Next {
+    let little = std.bytes.load_u32_le(b, 0)
+    let family = if little > 0xffff { little.swap_bytes() } else { little }
+    match family {
+        2 => go(.Ipv4)
+        10 | 23 | 24 | 28 | 30 => go(.Ipv6)
+        _ => unknown(family)
+    }
+}
+
+priv fn by_cooked(c: Cooked) -> Next {
+    match c.kind() {
+        4 => go(.Llc)
+        kind if kind <= ETHERNET_LENGTH_MAX => unknown(kind.to_u32())
+        kind => by_type(kind)
+    }
+}
+
+priv fn by_length(b: [u8], at: u64) -> Next {
+    // Old Novell networks put IPX here without LLC. It starts with a checksum of all ones.
+    let old = b.len() - at >= 2 && std.bytes.load_u16_be(b, at) == 0xffff
+    if old { unknown(0xffff) } else { go(.Llc) }
+}
+
+@inline(always)
+priv fn by_type(kind: u16) -> Next {
+    match kind {
+        0x0800 => go(.Ipv4)
+        0x86dd => go(.Ipv6)
+        0x0806 | 0x8035 => go(.Arp)
+        0x8100 | 0x88a8 | 0x9100 => go(.Vlan)
+        _ => unknown(kind.to_u32())
+    }
+}
+
+@inline(always)
+priv fn by_protocol(number: u8) -> Next {
+    match number {
+        0 => go(.HopByHop)
+        1 => go(.Icmp)
+        4 => go(.Ipv4)
+        6 => go(.Tcp)
+        17 => go(.Udp)
+        41 => go(.Ipv6)
+        43 => go(.Routing)
+        44 => go(.Fragment)
+        51 => go(.Auth)
+        58 => go(.Icmpv6)
+        59 => halt(.End)
+        60 => go(.Destination)
+        _ => unknown(number.to_u32())
+    }
+}
+
+@inline(always)
+priv fn step_ip(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    if l.kind is .Ipv6 {
+        let p = Ipv6.of(b)?
+        l.body += IPV6_SIZE
+        // Without a length it goes on to the end of what is around it.
+        if p.length() != 0 { l.limit(IPV6_SIZE + p.length().to_u64()) }
+        return by_protocol(p.next())
+    }
+    let p = Ipv4.of(b)?
+    l.body += p.size()
+    let length = p.length().to_u64()
+    if length != 0 {
+        if length < p.size() { fail Fault { why: .Value, at: 2 } }
+        l.limit(length)
+    }
+    if p.offset() != 0 { return halt(.Fragment) }
+    if p.more() { l.cut = true }
+    by_protocol(p.protocol())
+}
+
+/// The length of a packet over 65,535 bytes. Wrong options are for those who read them to find.
+priv fn jumbo(options: Ipv6Options) -> Option<u64> {
+    let o = options
+    while (try o.next()) is .Ok(.Some(one)) {
+        if one is .Jumbo(n) { return .Some(n.to_u64()) }
+    }
+    .None
+}
+
+priv fn step_between(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    let (size, follows): (u64, u8) = match l.kind {
+        .HopByHop => {
+            let o = Ipv6Options.of(b)?
+            // This one counts from here too, and only makes sense if the usual one can't say it.
+            if jumbo(o) is .Some(n) && n > 0xffff { l.limit(n) }
+            (o.size(), o.follows())
+        }
+        .Destination => { let o = Ipv6Options.of(b)?; (o.size(), o.follows()) }
+        .Routing => { let r = Routing.of(b)?; (r.size(), r.follows()) }
+        .Auth => { let a = Auth.of(b)?; (a.size(), a.follows()) }
+        _ => {
+            let f = Fragment.of(b)?
+            if f.offset() != 0 { l.body += FRAGMENT_SIZE; return halt(.Fragment) }
+            if f.more() { l.cut = true }
+            (FRAGMENT_SIZE, f.follows())
+        }
+    }
+    l.body += size
+    by_protocol(follows)
+}
+
+@inline(always)
+priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    match l.kind {
+        .Tcp => {
+            let t = Tcp.of(b)?
+            l.body += t.size()
+            if l.body == l.end && !l.cut { return halt(.End) }
+            if t.source() == 53 || t.target() == 53 { return dns_in_tcp(b, mut l, t.size()) }
+            halt(.Data)
+        }
+        .Udp => {
+            let u = Udp.of(b)?
+            l.body += UDP_SIZE
+            if u.length() != 0 { l.limit(u.length().to_u64()) }
+            if l.body == l.end && !l.cut { return halt(.End) }
+            if is_dns(u.source()) || is_dns(u.target()) { return go(.Dns) }
+            halt(.Data)
+        }
+        _ => {
+            let _ = Icmp.of(b)?
+            l.body += ICMP_SIZE
+            halt(if l.body == l.end && !l.cut { .End } else { .Data })
+        }
+    }
+}
+
+/// DNS, multicast DNS, and LLMNR, which all have the same form.
+@inline(always)
+priv fn is_dns(port: u16) -> bool { port == 53 || port == 5353 || port == 5355 }
+
+/// Over TCP every message has its length before it. This finds the first in a segment that starts
+/// with one and holds all of it. Others need the whole stream.
+priv fn dns_in_tcp(b: [u8], mut l: Layer, size: u64) -> Next {
+    if b.len() - size < 2 { return halt(.Partial) }
+    let length = std.bytes.load_u16_be(b, size).to_u64()
+    if length > b.len() - size - 2 { return halt(.Partial) }
+    l.body += 2
+    go(.Dns)
+}

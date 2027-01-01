@@ -1,0 +1,86 @@
+/// Prints every frame of the capture files it is given: one line each, and a field after every tab.
+namespace centrifuge_spin
+
+const FLUSH: u64 = 1_048_576
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let bad: u8 = 0
+    for path in std.os.args() {
+        try { show(path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("can't read or write for $path")
+                bad = 1
+            }
+        }
+    }
+    bad
+}
+
+/// Shows a file up to its end or its first fault, which gets a line of its own.
+fn show(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let out = std.bytes.Bytes.with_capacity(2 * FLUSH)
+    out.push_str("file $path\n")
+    let tube = centrifuge.Tube.new()
+    let c = centrifuge.Capture.open(file) catch {
+        centrifuge.Fault { why, at } => {
+            std.sys.Stdio.write_out("file $path\nfault $why $at\n")?
+            return
+        }
+    }
+    let n: u64 = 0
+    while true {
+        let next = c.next(file) catch {
+            centrifuge.Fault { why, at } => { out.push_str("fault $why $at\n"); break }
+        }
+        let .Some(f) = next else { break }
+        n += 1
+        out.push_str("frame $n")
+        put(mut out, "frame.cap_len", f.end - f.at)
+        put(mut out, "frame.len", f.wire)
+        put_time(mut out, "frame.time_epoch", f.time)
+        show_frame(mut out, mut tube, file[f.at..f.end], f.wire, centrifuge.Link.of(f.link))
+        out.push_byte('\n')
+        if out.len() > FLUSH { std.sys.Stdio.write_out(out)?; out.clear() }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Shows the layers of a frame, and of the packets quoted in it, each inside the one before.
+fn show_frame(
+    mut out: std.bytes.Bytes, mut tube: centrifuge.Tube, frame: [u8], wire: u64
+    link: centrifuge.Link
+) {
+    let at: u64 = 0
+    let size = wire
+    let how = link
+    // A quoted packet can quote another.
+    for _ in 0..8 {
+        let b = frame[at..]
+        centrifuge.spin(b, size, how, mut tube)
+        for i in 0..tube.len() {
+            show_layer(mut out, tube, b, i) catch {
+                centrifuge.Fault { why, at: inner } => out.push_str("\tfault=$why $inner")
+            }
+        }
+        out.push_str("\tstop=${tube.stop()}")
+        let .Some(l) = quoted(tube, b) else { return }
+        at += l.body
+        // A quote is the start of a packet, whose end is elsewhere.
+        size = std.u64.MAX
+        how = .Raw
+        out.push_str("\tquoted=1")
+    }
+}
+
+fn quoted(tube: centrifuge.Tube, b: [u8]) -> Option<centrifuge.Layer> {
+    if tube.len() == 0 { return .None }
+    let l = tube.layer(tube.len() - 1)
+    let version: u64 = match l.kind {
+        .Icmp => 4
+        .Icmpv6 => 6
+        _ => return .None
+    }
+    let i = centrifuge.Icmp.of(l.of(b)) catch { centrifuge.Fault { .. } => return .None }
+    if i.quotes(version) && l.end > l.body { .Some(l) } else { .None }
+}

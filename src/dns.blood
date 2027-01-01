@@ -1,0 +1,269 @@
+/// DNS messages (RFC 1035), with the records that are in use today.
+namespace centrifuge
+
+/// A whole message. Names point back into it, so its records only mean something together with it.
+@derive(Copy)
+pub struct Dns { priv raw: [u8] }
+
+const DNS_FIXED: u64 = 12
+/// A name with its lengths and its end, as RFC 1035 limits it.
+const NAME_MAX: u64 = 255
+
+/// Reads the fixed part. The rest is read, and can be wrong, step by step.
+pub fn Dns.of(b: [u8]) -> Dns fails { Fault } {
+    expect_bytes(b, DNS_FIXED)?
+    Dns { raw: b }
+}
+
+pub fn Dns.fixed_size(_d: Dns) -> u64 { DNS_FIXED }
+pub fn Dns.id(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 0) }
+pub fn Dns.flags(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 2) }
+pub fn Dns.answers_back(d: Dns) -> bool { d.raw[2] & 0x80 != 0 }
+pub fn Dns.operation(d: Dns) -> u8 { (d.raw[2] >> 3) & 15 }
+pub fn Dns.authoritative(d: Dns) -> bool { d.raw[2] & 4 != 0 }
+/// It didn't fit. Ask again over TCP.
+pub fn Dns.truncated(d: Dns) -> bool { d.raw[2] & 2 != 0 }
+pub fn Dns.code(d: Dns) -> u8 { d.raw[3] & 15 }
+pub fn Dns.questions(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 4) }
+pub fn Dns.answers(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 6) }
+pub fn Dns.authorities(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 8) }
+pub fn Dns.additionals(d: Dns) -> u16 { std.bytes.load_u16_be(d.raw, 10) }
+
+/// The labels of a name, and where it goes on after a pointer.
+///
+/// Every pointer must point to before the part of the name that it ends. Names are made that way,
+/// and it means that reading one always ends.
+@derive(Copy)
+pub struct Labels { priv raw: [u8], priv at: u64, priv start: u64, priv size: u64 = 1 }
+
+/// The name that starts at `at`, which is from the start of the message.
+pub fn Dns.labels(d: Dns, at: u64) -> Labels { Labels { raw: d.raw, at, start: at } }
+
+pub fn Labels.next(mut n: Labels) -> Option<[u8]> fails { Fault } {
+    while true {
+        if n.at >= n.raw.len() { fail Fault { why: .Short, at: n.at } }
+        let size = n.raw[n.at].to_u64()
+        if size == 0 { return .None }
+        if size < 64 {
+            if size > n.raw.len() - n.at - 1 { fail Fault { why: .Short, at: n.at } }
+            n.size += size + 1
+            if n.size > NAME_MAX { fail Fault { why: .Value, at: n.at } }
+            let from = n.at + 1
+            n.at = from + size
+            return .Some(n.raw[from..n.at])
+        }
+        if size < 192 { fail Fault { why: .Value, at: n.at } }
+        if n.raw.len() - n.at < 2 { fail Fault { why: .Short, at: n.at } }
+        let to = (std.bytes.load_u16_be(n.raw, n.at) & 0x3fff).to_u64()
+        if to >= n.start { fail Fault { why: .Value, at: n.at } }
+        n.at = to
+        n.start = to
+    }
+    .None
+}
+
+/// Where the name at `at` ends, without going where it points.
+pub fn Dns.after_name(d: Dns, at: u64) -> u64 fails { Fault } {
+    let i = at
+    while i - at < NAME_MAX {
+        if i >= d.raw.len() { fail Fault { why: .Short, at: i } }
+        let size = d.raw[i].to_u64()
+        if size == 0 { return i + 1 }
+        if size >= 192 {
+            if d.raw.len() - i < 2 { fail Fault { why: .Short, at: i } }
+            return i + 2
+        }
+        if size >= 64 { fail Fault { why: .Value, at: i } }
+        i += size + 1
+    }
+    fail Fault { why: .Value, at: i }
+}
+
+/// Adds the name at `at` as text, without a dot at the end except for the root, which is ".".
+/// Dots and backslashes inside a label, and bytes that aren't visible ASCII, are escaped as in
+/// zone files, so two different names never give the same text.
+pub fn Dns.write_name(d: Dns, at: u64, mut out: std.bytes.Bytes) fails { Fault } {
+    let labels = d.labels(at)
+    let first = true
+    while labels.next()? is .Some(label) {
+        if !first { out.push_byte('.') }
+        first = false
+        for c in label {
+            if c == '.' || c == '\\' {
+                out.push_byte('\\')
+                out.push_byte(c)
+            } else if c > ' ' && c < 127 {
+                out.push_byte(c)
+            } else {
+                out.push_byte('\\')
+                out.push_byte('0' + c / 100)
+                out.push_byte('0' + c / 10 % 10)
+                out.push_byte('0' + c % 10)
+            }
+        }
+    }
+    if first { out.push_byte('.') }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Section { Question, Answer, Authority, Additional }
+
+/// A question or a record. Places are from the start of the message.
+@derive(Copy, Eq, std.Show)
+pub struct Record {
+    pub section: Section
+    pub name: u64
+    pub kind: u16
+    pub class: u16
+    /// How many seconds it holds. Questions have none.
+    pub life: u32 = 0
+    pub at: u64
+    pub end: u64
+}
+
+/// Goes through the questions and then the records, in order.
+@derive(Copy)
+pub struct Records { priv raw: [u8], priv at: u64 = DNS_FIXED, priv passed: u64 = 0 }
+
+pub fn Dns.records(d: Dns) -> Records { Records { raw: d.raw } }
+
+priv fn section(d: Dns, i: u64) -> Option<Section> {
+    let end = d.questions().to_u64()
+    if i < end { return .Some(.Question) }
+    end += d.answers().to_u64()
+    if i < end { return .Some(.Answer) }
+    end += d.authorities().to_u64()
+    if i < end { return .Some(.Authority) }
+    end += d.additionals().to_u64()
+    if i < end { .Some(.Additional) } else { .None }
+}
+
+pub fn Records.next(mut r: Records) -> Option<Record> fails { Fault } {
+    let d = Dns { raw: r.raw }
+    let .Some(part) = section(d, r.passed) else { return .None }
+    let name = r.at
+    let i = d.after_name(name)?
+    let fixed: u64 = if part is .Question { 4 } else { 10 }
+    if r.raw.len() - i < fixed { fail Fault { why: .Short, at: i } }
+    let kind = std.bytes.load_u16_be(r.raw, i)
+    let class = std.bytes.load_u16_be(r.raw, i + 2)
+    let at = i + fixed
+    let life: u32 = 0
+    let end = at
+    if !(part is .Question) {
+        life = std.bytes.load_u32_be(r.raw, i + 4)
+        end = at + std.bytes.load_u16_be(r.raw, i + 8).to_u64()
+        if end > r.raw.len() { fail Fault { why: .Short, at: i + 8 } }
+    }
+    r.at = end
+    r.passed += 1
+    .Some(Record { section: part, name, kind, class, life, at, end })
+}
+
+/// Where the records end. Anything after that isn't part of the message.
+pub fn Records.at(r: Records) -> u64 { r.at }
+
+/// What a record says. A `u64` in here is the place of a name, for `Dns.labels` and `write_name`.
+@derive(Copy)
+pub enum Data {
+    Address([u8])
+    /// NS, CNAME, PTR or DNAME.
+    Name(u64)
+    Authority {
+        primary: u64, mailbox: u64, serial: u32, refresh: u32, retry: u32, expire: u32
+        minimum: u32
+    }
+    Mail { preference: u16, server: u64 }
+    Text(Texts)
+    Server { priority: u16, weight: u16, port: u16, target: u64 }
+    Naming {
+        order: u16, preference: u16, flags: [u8], services: [u8], expression: [u8]
+        replacement: u64
+    }
+    /// SVCB or HTTPS. With priority 0 it is an alias, and has no parameters.
+    Service { priority: u16, target: u64, parameters: Pairs }
+    Extended(Edns)
+    Signer { tag: u16, algorithm: u8, digest: u8, hash: [u8] }
+    Key { flags: u16, protocol: u8, algorithm: u8, key: [u8] }
+    Signature {
+        covers: u16, algorithm: u8, labels: u8, life: u32, expires: u32, starts: u32, tag: u16
+        signer: u64, signature: [u8]
+    }
+    /// The next name that exists, and the types that this one has.
+    NextName { next: u64, kinds: Kinds }
+    NextHash { hash: u8, flags: u8, rounds: u16, salt: [u8], next: [u8], kinds: Kinds }
+    Fingerprint { algorithm: u8, hash: u8, print: [u8] }
+    /// TLSA or SMIMEA.
+    Certificate { usage: u8, selector: u8, matching: u8, data: [u8] }
+    Issuer { flags: u8, tag: [u8], value: [u8] }
+    /// URI (RFC 7553).
+    Resource { priority: u16, weight: u16, target: [u8] }
+    Other([u8])
+}
+
+/// The record in which a message says what its sender can do (RFC 6891). It uses the fields of a
+/// record for other things.
+@derive(Copy)
+pub struct Edns {
+    /// The largest message that the sender takes over UDP.
+    pub size: u16
+    /// The upper 8 bits of the message's code.
+    pub code: u8
+    pub version: u8
+    pub flags: u16
+    pub options: Pairs
+}
+
+/// Strings that each have their length in a byte before them.
+@derive(Copy)
+pub struct Texts { priv raw: [u8], priv at: u64 = 0 }
+
+pub fn Texts.next(mut t: Texts) -> Option<[u8]> fails { Fault } {
+    if t.at >= t.raw.len() { return .None }
+    let size = t.raw[t.at].to_u64()
+    if size > t.raw.len() - t.at - 1 { fail Fault { why: .Short, at: t.at } }
+    let from = t.at + 1
+    t.at = from + size
+    .Some(t.raw[from..t.at])
+}
+
+/// Options that each have a 16-bit number and a 16-bit length before them.
+@derive(Copy)
+pub struct Pairs { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub struct Pair { pub kind: u16, pub data: [u8] }
+
+pub fn Pairs.next(mut p: Pairs) -> Option<Pair> fails { Fault } {
+    if p.at >= p.raw.len() { return .None }
+    if p.raw.len() - p.at < 4 { fail Fault { why: .Short, at: p.at } }
+    let kind = std.bytes.load_u16_be(p.raw, p.at)
+    let size = std.bytes.load_u16_be(p.raw, p.at + 2).to_u64()
+    if size > p.raw.len() - p.at - 4 { fail Fault { why: .Short, at: p.at + 2 } }
+    let from = p.at + 4
+    p.at = from + size
+    .Some(Pair { kind, data: p.raw[from..p.at] })
+}
+
+/// A set of record types, in blocks of 256 (RFC 4034).
+@derive(Copy)
+pub struct Kinds { priv raw: [u8], priv at: u64 = 0, priv bit: u64 = 0 }
+
+pub fn Kinds.next(mut k: Kinds) -> Option<u16> fails { Fault } {
+    while k.at < k.raw.len() {
+        if k.raw.len() - k.at < 2 { fail Fault { why: .Short, at: k.at } }
+        let size = k.raw[k.at + 1].to_u64()
+        if size == 0 || size > 32 { fail Fault { why: .Value, at: k.at + 1 } }
+        if size > k.raw.len() - k.at - 2 { fail Fault { why: .Short, at: k.at + 1 } }
+        while k.bit < size * 8 {
+            let i = k.bit
+            k.bit += 1
+            if k.raw[k.at + 2 + i / 8] & (0x80u8 >> (i % 8).to_u8()) != 0 {
+                return .Some(((k.raw[k.at].to_u64() << 8) | i).to_u16())
+            }
+        }
+        k.at += size + 2
+        k.bit = 0
+    }
+    .None
+}

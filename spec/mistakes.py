@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Plants one mistake at a time in a copy of the library, and says which ones the tests catch.
+
+    spec/mistakes.py [filter]
+"""
+import concurrent.futures, os, pathlib, shutil, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+# Few by default, as somebody may be using this computer.
+CORES = int(os.environ.get("CORES", "4"))
+MISTAKES = [
+    ("ethernet lengths taken for types", "link.blood", "u16 = 1_500", "u16 = 1_400"),
+    ("vlan id with the drop bit", "link.blood", "& 0x0fff }", "& 0x1fff }"),
+    ("ipv4 header length unchecked", "ip.blood", "|| size < IPV4_SIZE", "|| size < 4"),
+    ("option length may be 0", "ip.blood", "if size < 2 { fail", "if size < 0 { fail"),
+    ("option may pass the header", "ip.blood", "if size > raw.len() - at { fail",
+     "if size > 60 { fail"),
+    ("tcp options go on after the end", "transport.blood", "|| o.raw[o.at] == 0 { return .None }",
+     "{ return .None }"),
+    ("any length for window scale", "transport.blood", "3 if n == 1 =>", "3 if n >= 1 =>"),
+    ("dns pointer to itself", "dns.blood", "if to >= n.start", "if to > n.start"),
+    ("dns name of any length", "dns.blood", "if n.size > NAME_MAX", "if n.size > 9_000"),
+    ("dots in labels not escaped", "dns.blood", "if c == '.' || c == '\\\\'", "if c == '\\\\'"),
+    ("record data may be left over", "dns_data.blood", "if t.at != t.end {", "if t.at > t.end {"),
+    ("record data past the message", "dns.blood", "if end > r.raw.len() {", "if end > 99_999 {"),
+    ("padding counted as payload", "spin.blood", "if !l.cut { l.end = l.at + size }", ""),
+    ("cut and wrong mixed up", "spin.blood", "why is .Short && cut", "why is .Short"),
+    ("cut payload taken for none", "spin.blood",
+     "if u.length() != 0 { l.limit(u.length().to_u64()) }\n"
+     "            if l.body == l.end && !l.cut", "if u.length() != 0 { l.limit(u.length().to_u64()) }\n"
+     "            if l.body == l.end"),
+    ("one layer too many", "spin.blood", "for _ in 0..LAYERS_MAX {", "for _ in 0..=LAYERS_MAX {"),
+    ("checksum forgets the odd byte", "checksum.blood",
+     "if at < b.len() { total += b[at].to_u64() }", ""),
+    ("checksum forgets the wide part's top", "checksum.blood",
+     "acc = std.simd.u64x4.wrapping_add(acc, v >> down)", "acc = acc | (v >> down) & low"),
+    ("pseudo header without the length", "checksum.blood", ".add_u16(length.to_u16())", ""),
+    ("a started checksum is bad", "verify.blood", "{ .Started } else", "{ .Bad } else"),
+    ("ipv6 text: last gap wins", "text.blood", "i + 1 - start > size", "i + 1 - start >= size"),
+    ("ipv6 text: one zero shortened", "text.blood", "let size: u64 = 1", "let size: u64 = 0"),
+    ("capture frame past the file", "capture.blood", "if size > left - header {", "if size > 99_999 {"),
+    ("pcapng interface unchecked", "capture.blood", "if n >= c.interfaces.len() {",
+     "if n > c.interfaces.len() {"),
+]
+
+
+def attempt(mistake):
+    name, file, old, new = mistake
+    with tempfile.TemporaryDirectory(prefix="centrifuge-") as folder:
+        copy = pathlib.Path(folder) / "centrifuge"
+        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", ".cache", "examples",
+                                                                  "workspace.blood"))
+        path = copy / "src" / file
+        text = path.read_text()
+        if text.count(old) != 1:
+            return name, f"NOT PLANTED: found {text.count(old)} times"
+        path.write_text(text.replace(old, new))
+        run = subprocess.run(["nice", "-n", "19", "blood", "test"], cwd=copy, text=True,
+                             capture_output=True, timeout=600, env=os.environ | {
+                                 "BLOOD_JOBS": "1", "BLOOD_TEST_TIMEOUT_MS": "10000"})
+        out = run.stdout + run.stderr
+        if run.returncode == 0:
+            return name, "MISSED"
+        # A loop without end is caught by the time limit.
+        if "fail cases" in out or "timeout cases" in out:
+            return name, "caught"
+        return name, "NOT RUN: " + " ".join(out.split())[:200]
+
+
+def main():
+    only = sys.argv[1] if len(sys.argv) > 1 else ""
+    chosen = [m for m in MISTAKES if only in m[0]]
+    wrong = 0
+    with concurrent.futures.ThreadPoolExecutor(CORES) as pool:
+        for name, result in pool.map(attempt, chosen):
+            wrong += result != "caught"
+            print(f"{result:8} {name}", flush=True)
+    print(f"{len(chosen) - wrong} of {len(chosen)} caught")
+    sys.exit(1 if wrong else 0)
+
+
+main()

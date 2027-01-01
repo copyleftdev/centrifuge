@@ -1,0 +1,217 @@
+/// Capture files: pcap, in all its variants, and pcapng.
+namespace centrifuge
+
+/// One captured frame. Its bytes are `file[at..end]`.
+@derive(Copy, Eq, std.Show)
+pub struct Frame {
+    pub at: u64
+    pub end: u64
+    /// How long it was before the capture cut it.
+    pub wire: u64
+    /// The number for `Link.of`.
+    pub link: u32
+    /// Nanoseconds since 1970. Files that give no time have 0.
+    pub time: u64
+}
+
+@derive(Copy, Eq)
+priv enum Form { Old { header: u64, nanos: bool, link: u32 }, New }
+
+/// What a pcapng file says about one place that it captured from.
+@derive(Copy)
+priv struct Interface { link: u32, snap: u64, per_second: u64 = 1_000_000, offset: u64 = 0 }
+
+/// Goes through the frames of a file that is all in memory.
+pub struct Capture {
+    priv form: Form
+    priv at: u64
+    priv big: bool
+    priv interfaces: Vec<Interface> = []
+}
+
+const SECTION: u32 = 0x0a0d_0d0a
+const SECTION_ORDER: u32 = 0x1a2b_3c4d
+/// No file has more in practice, and a wrong one mustn't use up the memory.
+const INTERFACES_MAX: u64 = 65_536
+const SECOND: u64 = 1_000_000_000
+
+priv fn word(b: [u8], at: u64, big: bool) -> u32 {
+    if big { std.bytes.load_u32_be(b, at) } else { std.bytes.load_u32_le(b, at) }
+}
+priv fn half(b: [u8], at: u64, big: bool) -> u16 {
+    if big { std.bytes.load_u16_be(b, at) } else { std.bytes.load_u16_le(b, at) }
+}
+
+/// Reads the start of a capture file. Give the same bytes to `next`.
+pub fn Capture.open(file: [u8]) -> Capture fails { Fault } {
+    expect_bytes(file, 24)?
+    if word(file, 0, true) == SECTION { return Capture { form: .New, at: 0, big: false } }
+    for big in [false, true] {
+        let (header, nanos): (u64, bool) = match word(file, 0, big) {
+            0xa1b2_c3d4 => (16, false)
+            0xa1b2_3c4d => (16, true)
+            // A variant from old Linux systems, with 8 more bytes for every frame.
+            0xa1b2_cd34 => (24, false)
+            _ => (0, false)
+        }
+        if header != 0 {
+            // The upper bits say whether frames have their checksum at the end.
+            let link = word(file, 20, big) & 0x0fff_ffff
+            return Capture { form: .Old { header, nanos, link }, at: 24, big }
+        }
+    }
+    fail Fault { why: .Value, at: 0 }
+}
+
+/// The next frame, or nothing at the end. After a fault there is nothing more to get.
+pub fn Capture.next(mut c: Capture, file: [u8]) -> Option<Frame> fails { Fault } {
+    match c.form {
+        .Old { header, nanos, link } => c.next_old(file, header, nanos, link)?
+        .New => c.next_new(file)?
+    }
+}
+
+priv fn Capture.next_old(
+    mut c: Capture, file: [u8], header: u64, nanos: bool, link: u32
+) -> Option<Frame> fails { Fault } {
+    let left = file.len() - c.at
+    if left == 0 { return .None }
+    let start = c.at
+    if left < header { c.at = file.len(); fail Fault { why: .Short, at: start } }
+    let size = word(file, start + 8, c.big).to_u64()
+    if size > left - header { c.at = file.len(); fail Fault { why: .Short, at: start + 8 } }
+    let seconds = word(file, start, c.big).to_u64()
+    let fraction = word(file, start + 4, c.big).to_u64()
+    let at = start + header
+    c.at = at + size
+    .Some(Frame {
+        at, end: c.at, wire: word(file, start + 12, c.big).to_u64(), link
+        time: seconds * SECOND + fraction * (if nanos { 1 } else { 1_000 })
+    })
+}
+
+priv fn Capture.next_new(mut c: Capture, file: [u8]) -> Option<Frame> fails { Fault } {
+    while c.at < file.len() {
+        let start = c.at
+        // Whatever is wrong, don't go on from here.
+        c.at = file.len()
+        if file.len() - start < 12 { fail Fault { why: .Short, at: start } }
+        if word(file, start, true) == SECTION { c.open_section(file, start)? }
+        let size = word(file, start + 4, c.big).to_u64()
+        if size < 12 || size % 4 != 0 { fail Fault { why: .Value, at: start + 4 } }
+        if size > file.len() - start { fail Fault { why: .Short, at: start + 4 } }
+        let end = start + size
+        let found = c.block(file, start + 8, end - 4, word(file, start, c.big))?
+        c.at = end
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// A section has its own byte order and its own interfaces.
+priv fn Capture.open_section(mut c: Capture, file: [u8], start: u64) fails { Fault } {
+    c.big = word(file, start + 8, true) == SECTION_ORDER
+    if !c.big && word(file, start + 8, false) != SECTION_ORDER {
+        fail Fault { why: .Value, at: start + 8 }
+    }
+    c.interfaces.clear()
+}
+
+/// Reads the block whose content is from `at` to `end`.
+priv fn Capture.block(
+    mut c: Capture, file: [u8], at: u64, end: u64, kind: u32
+) -> Option<Frame> fails { Fault } {
+    let size = end - at
+    match kind {
+        1 => {
+            if size < 8 { fail Fault { why: .Short, at } }
+            if c.interfaces.len() == INTERFACES_MAX { fail Fault { why: .Value, at } }
+            c.interfaces.push(c.interface(file, at, end)?)
+            .None
+        }
+        3 => {
+            if size < 4 { fail Fault { why: .Short, at } }
+            if c.interfaces.len() == 0 { fail Fault { why: .Value, at } }
+            let i = c.interfaces[0]
+            let wire = word(file, at, c.big).to_u64()
+            let kept = std.num.min(wire, size - 4)
+            if i.snap != 0 { kept = std.num.min(kept, i.snap) }
+            .Some(Frame { at: at + 4, end: at + 4 + kept, wire, link: i.link, time: 0 })
+        }
+        2 | 6 => {
+            if size < 20 { fail Fault { why: .Short, at } }
+            // The old form has 16 bits of interface, and 16 of how many frames were lost.
+            let n = if kind == 6 { word(file, at, c.big).to_u64() } else {
+                half(file, at, c.big).to_u64()
+            }
+            if n >= c.interfaces.len() { fail Fault { why: .Value, at } }
+            let kept = word(file, at + 12, c.big).to_u64()
+            if kept > size - 20 { fail Fault { why: .Short, at: at + 12 } }
+            let high = word(file, at + 4, c.big).to_u64()
+            let ticks = (high << 32) | word(file, at + 8, c.big).to_u64()
+            let i = c.interfaces[n]
+            .Some(Frame {
+                at: at + 20, end: at + 20 + kept, wire: word(file, at + 16, c.big).to_u64()
+                link: i.link, time: i.nanoseconds(ticks)
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn Capture.interface(
+    c: Capture, file: [u8], at: u64, end: u64
+) -> Interface fails { Fault } {
+    let i = Interface {
+        link: half(file, at, c.big).to_u32(), snap: word(file, at + 4, c.big).to_u64()
+    }
+    let o = at + 8
+    while end - o >= 4 {
+        let kind = half(file, o, c.big)
+        let size = half(file, o + 2, c.big).to_u64()
+        if kind == 0 { break }
+        if size > end - o - 4 { fail Fault { why: .Short, at: o + 2 } }
+        if kind == 9 && size == 1 { i.per_second = ticks_per_second(file[o + 4], o + 4)? }
+        if kind == 14 && size == 8 {
+            let first = word(file, o + 4, c.big).to_u64()
+            let second = word(file, o + 8, c.big).to_u64()
+            i.offset = if c.big { (first << 32) | second } else { (second << 32) | first }
+        }
+        o += 4 + std.num.min((size + 3) / 4 * 4, end - o - 4)
+    }
+    i
+}
+
+/// A power of 10, or of 2 if the top bit is set.
+priv fn ticks_per_second(x: u8, at: u64) -> u64 fails { Fault } {
+    let power = (x & 127).to_u64()
+    if x >= 128 {
+        if power > 63 { fail Fault { why: .Value, at } }
+        return 1u64 << power
+    }
+    if power > 19 { fail Fault { why: .Value, at } }
+    let n: u64 = 1
+    for _ in 0..power { n *= 10 }
+    n
+}
+
+/// Times past the year 2554 don't fit, and only wrong files have them. They wrap around.
+priv fn Interface.nanoseconds(i: Interface, ticks: u64) -> u64 {
+    let whole = (ticks / i.per_second).wrapping_add(i.offset).wrapping_mul(SECOND)
+    whole.wrapping_add(scale(ticks % i.per_second, i.per_second))
+}
+
+/// `part / per_second` in nanoseconds, one digit at a time, as the product may not fit in 64 bits.
+priv fn scale(part: u64, per_second: u64) -> u64 {
+    // Ten times this still fits. Faster clocks lose 4 bits, and keep at least 56.
+    let drop: u64 = if per_second > 1u64 << 60 { 4 } else { 0 }
+    let whole = per_second >> drop
+    let left = part >> drop
+    let nanos: u64 = 0
+    for _ in 0..9 {
+        left *= 10
+        nanos = nanos * 10 + left / whole
+        left %= whole
+    }
+    nanos
+}

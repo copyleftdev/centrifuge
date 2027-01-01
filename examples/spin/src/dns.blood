@@ -1,0 +1,136 @@
+/// The fields of DNS messages.
+namespace centrifuge_spin
+
+fn show_dns(mut out: std.bytes.Bytes, d: centrifuge.Dns) fails { centrifuge.Fault } {
+    put_hex(mut out, "dns.id", d.id().to_u64(), 4)
+    put_hex(mut out, "dns.flags", d.flags().to_u64(), 4)
+    put(mut out, "dns.count.queries", d.questions().to_u64())
+    put(mut out, "dns.count.answers", d.answers().to_u64())
+    put(mut out, "dns.count.auth_rr", d.authorities().to_u64())
+    put(mut out, "dns.count.add_rr", d.additionals().to_u64())
+    let records = d.records()
+    while records.next()? is .Some(r) {
+        if r.section is .Question {
+            put_name(mut out, "dns.qry.name", d, r.name)?
+            put(mut out, "dns.qry.type", r.kind.to_u64())
+            continue
+        }
+        // Wireshark shows the names of SRV records in parts instead.
+        if r.kind != 33 { put_name(mut out, "dns.resp.name", d, r.name)? }
+        put(mut out, "dns.resp.type", r.kind.to_u64())
+        put(mut out, "dns.resp.len", r.end - r.at)
+        if r.kind != 41 { put(mut out, "dns.resp.ttl", r.life.to_u64()) }
+        show_data(mut out, d, d.data(r)?, r.kind)?
+    }
+}
+
+fn put_name(
+    mut out: std.bytes.Bytes, name: str, d: centrifuge.Dns, at: u64
+) fails { centrifuge.Fault } {
+    out.push_str("\t$name=")
+    d.write_name(at, mut out)?
+}
+
+fn show_data(
+    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.Data, kind: u16
+) fails { centrifuge.Fault } {
+    match x {
+        .Address(a) => put_ip(mut out, if a.len() == 4 { "dns.a" } else { "dns.aaaa" }, a)
+        .Name(at) => {
+            let name = match kind {
+                2 => "dns.ns"
+                5 => "dns.cname"
+                12 => "dns.ptr.domain_name"
+                _ => "dns.dname"
+            }
+            put_name(mut out, name, d, at)?
+        }
+        .Authority { primary, mailbox, serial, refresh, retry, expire, minimum } => {
+            put_name(mut out, "dns.soa.mname", d, primary)?
+            put_name(mut out, "dns.soa.rname", d, mailbox)?
+            put(mut out, "dns.soa.serial_number", serial.to_u64())
+            put(mut out, "dns.soa.refresh_interval", refresh.to_u64())
+            put(mut out, "dns.soa.retry_interval", retry.to_u64())
+            put(mut out, "dns.soa.expire_limit", expire.to_u64())
+            put(mut out, "dns.soa.minimum_ttl", minimum.to_u64())
+        }
+        .Mail { preference, server } => {
+            put(mut out, "dns.mx.preference", preference.to_u64())
+            put_name(mut out, "dns.mx.mail_exchange", d, server)?
+        }
+        .Text(texts) => {
+            let t = texts
+            while t.next()? is .Some(s) { put(mut out, "dns.txt.length", s.len()) }
+        }
+        .Server { priority, weight, port, target } => {
+            put(mut out, "dns.srv.priority", priority.to_u64())
+            put(mut out, "dns.srv.weight", weight.to_u64())
+            put(mut out, "dns.srv.port", port.to_u64())
+            put_name(mut out, "dns.srv.target", d, target)?
+        }
+        .Naming { order, preference, flags, services, expression, replacement } => {
+            put(mut out, "dns.naptr.order", order.to_u64())
+            put(mut out, "dns.naptr.preference", preference.to_u64())
+            put_text(mut out, "dns.naptr.flags", flags)
+            put_text(mut out, "dns.naptr.service", services)
+            put_text(mut out, "dns.naptr.regex", expression)
+            put_name(mut out, "dns.naptr.replacement", d, replacement)?
+        }
+        _ => show_newer(mut out, d, x)?
+    }
+}
+
+fn put_kinds(mut out: std.bytes.Bytes, all: centrifuge.Kinds) fails { centrifuge.Fault } {
+    let kinds = all
+    while kinds.next()? is .Some(k) { put(mut out, "dns.resp.type", k.to_u64()) }
+}
+
+fn show_newer(
+    mut out: std.bytes.Bytes, d: centrifuge.Dns, x: centrifuge.Data
+) fails { centrifuge.Fault } {
+    match x {
+        .Service { priority, target, parameters } => {
+            put(mut out, "dns.svcb.svcpriority", priority.to_u64())
+            put_name(mut out, "dns.svcb.targetname", d, target)?
+            let p = parameters
+            while p.next()? is .Some(one) {
+                put(mut out, "dns.svcb.svcparam.key", one.kind.to_u64())
+            }
+        }
+        .Extended(e) => {
+            put(mut out, "dns.rr.udp_payload_size", e.size.to_u64())
+            put(mut out, "dns.resp.edns0_version", e.version.to_u64())
+            let p = e.options
+            while p.next()? is .Some(one) { put(mut out, "dns.opt.code", one.kind.to_u64()) }
+        }
+        .Resource { priority, weight, target } => {
+            put(mut out, "dns.srv.priority", priority.to_u64())
+            put(mut out, "dns.srv.weight", weight.to_u64())
+            put_text(mut out, "dns.srv.target", target)
+        }
+        .Signer { tag, algorithm, digest, .. } => {
+            put_hex(mut out, "dns.ds.key_id", tag.to_u64(), 4)
+            put(mut out, "dns.ds.algorithm", algorithm.to_u64())
+            put(mut out, "dns.ds.digest_type", digest.to_u64())
+        }
+        .Key { flags, protocol, algorithm, .. } => {
+            put_hex(mut out, "dns.dnskey.flags", flags.to_u64(), 4)
+            put(mut out, "dns.dnskey.protocol", protocol.to_u64())
+            put(mut out, "dns.dnskey.algorithm", algorithm.to_u64())
+        }
+        .Signature { covers, algorithm, labels, life, tag, signer, .. } => {
+            put(mut out, "dns.rrsig.type_covered", covers.to_u64())
+            put(mut out, "dns.rrsig.algorithm", algorithm.to_u64())
+            put(mut out, "dns.rrsig.labels", labels.to_u64())
+            put(mut out, "dns.rrsig.original_ttl", life.to_u64())
+            put(mut out, "dns.rrsig.key_tag", tag.to_u64())
+            put_name(mut out, "dns.rrsig.signers_name", d, signer)?
+        }
+        .NextName { next, kinds } => {
+            put_name(mut out, "dns.nsec.next_domain_name", d, next)?
+            put_kinds(mut out, kinds)?
+        }
+        .NextHash { kinds, .. } => put_kinds(mut out, kinds)?
+        _ => {}
+    }
+}

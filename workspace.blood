@@ -1,0 +1,4 @@
+/// The package at the root is the library. The examples print capture files, and measure it.
+Workspace {
+    members: [".", "examples/spin", "examples/bench"]
+}

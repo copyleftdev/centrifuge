@@ -1,0 +1,216 @@
+/// IPv4, IPv6, and the headers that IPv6 puts in between.
+namespace centrifuge
+
+/// An IPv4 header with its options.
+@derive(Copy)
+pub struct Ipv4 { priv raw: [u8] }
+
+pub const IPV4_SIZE: u64 = 20
+
+/// Reads the header. Whether the length it gives fits what was captured is not decided here.
+@inline(always)
+pub fn Ipv4.of(b: [u8]) -> Ipv4 fails { Fault } {
+    expect_bytes(b, IPV4_SIZE)?
+    let size = (b[0] & 15).to_u64() * 4
+    if b[0] >> 4 != 4 || size < IPV4_SIZE { fail Fault { why: .Value, at: 0 } }
+    expect_bytes(b, size)?
+    Ipv4 { raw: b[..size] }
+}
+
+pub fn Ipv4.size(p: Ipv4) -> u64 { p.raw.len() }
+pub fn Ipv4.services(p: Ipv4) -> u8 { p.raw[1] >> 2 }
+pub fn Ipv4.congestion(p: Ipv4) -> u8 { p.raw[1] & 3 }
+/// Header and payload. Network cards that cut up packets themselves leave it 0 in captures.
+pub fn Ipv4.length(p: Ipv4) -> u16 { std.bytes.load_u16_be(p.raw, 2) }
+pub fn Ipv4.id(p: Ipv4) -> u16 { std.bytes.load_u16_be(p.raw, 4) }
+/// The bit that must be 0 (RFC 791), or the one that says the packet is evil (RFC 3514).
+pub fn Ipv4.reserved(p: Ipv4) -> bool { p.raw[6] & 0x80 != 0 }
+pub fn Ipv4.whole_only(p: Ipv4) -> bool { p.raw[6] & 0x40 != 0 }
+pub fn Ipv4.more(p: Ipv4) -> bool { p.raw[6] & 0x20 != 0 }
+/// Where in the whole packet this fragment goes, in bytes.
+pub fn Ipv4.offset(p: Ipv4) -> u64 { (std.bytes.load_u16_be(p.raw, 6) & 0x1fff).to_u64() * 8 }
+pub fn Ipv4.hops(p: Ipv4) -> u8 { p.raw[8] }
+pub fn Ipv4.protocol(p: Ipv4) -> u8 { p.raw[9] }
+pub fn Ipv4.sum(p: Ipv4) -> u16 { std.bytes.load_u16_be(p.raw, 10) }
+pub fn Ipv4.sum_ok(p: Ipv4) -> bool { checksum(p.raw) == 0 }
+pub fn Ipv4.source(p: Ipv4) -> [u8] { p.raw[12..16] }
+pub fn Ipv4.target(p: Ipv4) -> [u8] { p.raw[16..20] }
+pub fn Ipv4.options(p: Ipv4) -> Ipv4Options { Ipv4Options { raw: p.raw } }
+pub fn Ipv4.pseudo(p: Ipv4, length: u64) -> Sum {
+    pseudo_header(p.source(), p.target(), p.protocol(), length)
+}
+
+/// Goes through the options of an IPv4 header.
+@derive(Copy)
+pub struct Ipv4Options { priv raw: [u8], priv at: u64 = IPV4_SIZE }
+
+@derive(Copy)
+pub enum Ipv4Option {
+    Nop
+    /// The addresses of the routers it went through. `next` counts from 1, from the option's start.
+    Record { next: u8, route: [u8] }
+    /// The addresses it must go through, in any way (loose) or directly (strict).
+    Route { strict: bool, next: u8, route: [u8] }
+    /// When it passed each router. `form` says if there are addresses too.
+    Times { next: u8, missed: u8, form: u8, entries: [u8] }
+    /// Every router should look at it (RFC 2113).
+    Alert(u16)
+    Other { kind: u8, data: [u8] }
+}
+
+/// The next one, or nothing after the last.
+pub fn Ipv4Options.next(mut o: Ipv4Options) -> Option<Ipv4Option> fails { Fault } {
+    if o.at >= o.raw.len() || o.raw[o.at] == 0 { return .None }
+    let kind = o.raw[o.at]
+    if kind == 1 { o.at += 1; return .Some(.Nop) }
+    let data = option_data(o.raw, o.at)?
+    let start = o.at
+    o.at += data.len() + 2
+    let known: Option<Ipv4Option> = match kind {
+        7 if data.len() >= 1 => .Some(.Record { next: data[0], route: data[1..] })
+        131 | 137 if data.len() >= 1 => {
+            .Some(.Route { strict: kind == 137, next: data[0], route: data[1..] })
+        }
+        68 if data.len() >= 2 => .Some(.Times {
+            next: data[0], missed: data[1] >> 4, form: data[1] & 15, entries: data[2..]
+        })
+        148 if data.len() == 2 => .Some(.Alert(std.bytes.load_u16_be(data, 0)))
+        7 | 131 | 137 | 68 | 148 => .None
+        _ => .Some(.Other { kind, data })
+    }
+    if known is .None { fail Fault { why: .Value, at: start + 1 } }
+    known
+}
+
+/// What is in the option at `at`, where a length follows the kind and counts both.
+pub fn option_data(raw: [u8], at: u64) -> [u8] fails { Fault } {
+    if raw.len() - at < 2 { fail Fault { why: .Short, at } }
+    let size = raw[at + 1].to_u64()
+    if size < 2 { fail Fault { why: .Value, at: at + 1 } }
+    if size > raw.len() - at { fail Fault { why: .Short, at: at + 1 } }
+    raw[at + 2..at + size]
+}
+
+/// The fixed IPv6 header.
+@derive(Copy)
+pub struct Ipv6 { priv raw: [u8] }
+
+pub const IPV6_SIZE: u64 = 40
+
+@inline(always)
+pub fn Ipv6.of(b: [u8]) -> Ipv6 fails { Fault } {
+    expect_bytes(b, IPV6_SIZE)?
+    if b[0] >> 4 != 6 { fail Fault { why: .Value, at: 0 } }
+    Ipv6 { raw: b[..IPV6_SIZE] }
+}
+
+priv fn Ipv6.class(p: Ipv6) -> u8 { (std.bytes.load_u16_be(p.raw, 0) >> 4).to_u8() }
+pub fn Ipv6.services(p: Ipv6) -> u8 { p.class() >> 2 }
+pub fn Ipv6.congestion(p: Ipv6) -> u8 { p.class() & 3 }
+pub fn Ipv6.flow(p: Ipv6) -> u32 { std.bytes.load_u32_be(p.raw, 0) & 0x000f_ffff }
+/// Everything after this header. 0 if it is too long to say here (RFC 2675).
+pub fn Ipv6.length(p: Ipv6) -> u16 { std.bytes.load_u16_be(p.raw, 4) }
+pub fn Ipv6.next(p: Ipv6) -> u8 { p.raw[6] }
+pub fn Ipv6.hops(p: Ipv6) -> u8 { p.raw[7] }
+pub fn Ipv6.source(p: Ipv6) -> [u8] { p.raw[8..24] }
+pub fn Ipv6.target(p: Ipv6) -> [u8] { p.raw[24..40] }
+/// `protocol` is the one that has the checksum, which needn't be `next`.
+pub fn Ipv6.pseudo(p: Ipv6, protocol: u8, length: u64) -> Sum {
+    pseudo_header(p.source(), p.target(), protocol, length)
+}
+
+/// An IPv6 header with options: for every router (hop by hop) or for the destination.
+@derive(Copy)
+pub struct Ipv6Options { priv raw: [u8], priv at: u64 = 2 }
+
+pub fn Ipv6Options.of(b: [u8]) -> Ipv6Options fails { Fault } {
+    Ipv6Options { raw: extension(b)? }
+}
+
+/// The bytes of a header that gives its length in 8 bytes, without the first 8.
+priv fn extension(b: [u8]) -> [u8] fails { Fault } {
+    expect_bytes(b, 8)?
+    let size = (b[1].to_u64() + 1) * 8
+    expect_bytes(b, size)?
+    b[..size]
+}
+
+@derive(Copy)
+pub enum Ipv6Option {
+    Pad(u64)
+    Alert(u16)
+    /// The real length of the payload, when it is more than 65,535.
+    Jumbo(u32)
+    Other { kind: u8, data: [u8] }
+}
+
+pub fn Ipv6Options.size(o: Ipv6Options) -> u64 { o.raw.len() }
+pub fn Ipv6Options.follows(o: Ipv6Options) -> u8 { o.raw[0] }
+
+pub fn Ipv6Options.next(mut o: Ipv6Options) -> Option<Ipv6Option> fails { Fault } {
+    if o.at >= o.raw.len() { return .None }
+    let kind = o.raw[o.at]
+    if kind == 0 { o.at += 1; return .Some(.Pad(1)) }
+    let start = o.at
+    if o.raw.len() - start < 2 { fail Fault { why: .Short, at: start } }
+    let size = o.raw[start + 1].to_u64()
+    if size > o.raw.len() - start - 2 { fail Fault { why: .Short, at: start + 1 } }
+    let data = o.raw[start + 2..start + 2 + size]
+    o.at = start + 2 + size
+    match kind {
+        1 => .Some(.Pad(size + 2))
+        5 if size == 2 => .Some(.Alert(std.bytes.load_u16_be(data, 0)))
+        0xc2 if size == 4 => .Some(.Jumbo(std.bytes.load_u32_be(data, 0)))
+        5 | 0xc2 => fail Fault { why: .Value, at: start + 1 }
+        _ => .Some(.Other { kind, data })
+    }
+}
+
+/// An IPv6 routing header of any type.
+@derive(Copy)
+pub struct Routing { priv raw: [u8] }
+
+pub fn Routing.of(b: [u8]) -> Routing fails { Fault } { Routing { raw: extension(b)? } }
+pub fn Routing.size(r: Routing) -> u64 { r.raw.len() }
+pub fn Routing.follows(r: Routing) -> u8 { r.raw[0] }
+pub fn Routing.kind(r: Routing) -> u8 { r.raw[2] }
+pub fn Routing.left(r: Routing) -> u8 { r.raw[3] }
+/// What depends on the type. For segment routing (4): last, flags, tag, and the segments.
+pub fn Routing.data(r: Routing) -> [u8] { r.raw[4..] }
+
+/// The IPv6 header of a packet in pieces.
+@derive(Copy)
+pub struct Fragment { priv raw: [u8] }
+
+pub const FRAGMENT_SIZE: u64 = 8
+
+pub fn Fragment.of(b: [u8]) -> Fragment fails { Fault } {
+    expect_bytes(b, FRAGMENT_SIZE)?
+    Fragment { raw: b[..FRAGMENT_SIZE] }
+}
+
+pub fn Fragment.follows(f: Fragment) -> u8 { f.raw[0] }
+/// Where in the whole packet this fragment goes, in bytes.
+pub fn Fragment.offset(f: Fragment) -> u64 { (std.bytes.load_u16_be(f.raw, 2) & 0xfff8).to_u64() }
+pub fn Fragment.more(f: Fragment) -> bool { f.raw[3] & 1 != 0 }
+pub fn Fragment.id(f: Fragment) -> u32 { std.bytes.load_u32_be(f.raw, 4) }
+
+/// An authentication header (RFC 4302), which IPv4 can have too.
+@derive(Copy)
+pub struct Auth { priv raw: [u8] }
+
+const AUTH_FIXED: u64 = 12
+
+pub fn Auth.of(b: [u8]) -> Auth fails { Fault } {
+    expect_bytes(b, AUTH_FIXED)?
+    let size = (b[1].to_u64() + 2) * 4
+    if size < AUTH_FIXED { fail Fault { why: .Value, at: 1 } }
+    expect_bytes(b, size)?
+    Auth { raw: b[..size] }
+}
+
+pub fn Auth.size(a: Auth) -> u64 { a.raw.len() }
+pub fn Auth.follows(a: Auth) -> u8 { a.raw[0] }
+pub fn Auth.parameters(a: Auth) -> u32 { std.bytes.load_u32_be(a.raw, 4) }
+pub fn Auth.sequence(a: Auth) -> u32 { std.bytes.load_u32_be(a.raw, 8) }
+pub fn Auth.proof(a: Auth) -> [u8] { a.raw[AUTH_FIXED..] }

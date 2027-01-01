@@ -1,0 +1,253 @@
+/// Frames that are damaged at random. Nothing may trap, run on, or point outside of the frame.
+namespace centrifuge.hostile_tests
+
+const ROUNDS: u64 = 300
+
+/// What was tried, so that no test can pass without trying it.
+@derive(Copy)
+struct Tally { read: u64 = 0, faults: u64 = 0 }
+
+/// A generator of numbers that are the same for the same seed (SplitMix64).
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+fn put16(mut out: Vec<u8>, x: u64) {
+    out.push(((x >> 8) & 255).to_u8())
+    out.push((x & 255).to_u8())
+}
+
+fn noise(mut out: Vec<u8>, mut d: Dice, n: u64) { for _ in 0..n { out.push(d.roll().to_u8()) } }
+
+/// Pads to a multiple of `unit`, with bytes that are often valid options.
+fn fill(mut out: Vec<u8>, mut d: Dice, n: u64) {
+    for _ in 0..n {
+        let few = 1 + d.below(8)
+        out.push(if d.below(4) == 0 { d.roll().to_u8() } else { few.to_u8() })
+    }
+}
+
+/// The headers of a made-up packet, each naming the next, with lengths that are mostly right.
+fn packet(mut d: Dice) -> Vec<u8> {
+    let out: Vec<u8> = []
+    noise(mut out, mut d, 12)
+    for _ in 0..d.below(4) { put16(mut out, 0x8100); noise(mut out, mut d, 2) }
+    let six = d.below(2) == 0
+    put16(mut out, if six { 0x86dd } else { 0x0800 })
+    let last: u64 = [1u64, 6, 17, 58, 4, 41, 60, 43][d.below(8)]
+    let size = 60 + d.below(200)
+    if six {
+        out.push_bytes([0x60, 0, 0, 0])
+        put16(mut out, size)
+        let between = d.below(3)
+        out.push((if between > 0 { [0u64, 60, 43, 44, 51][d.below(5)] } else { last }).to_u8())
+        noise(mut out, mut d, 33)
+        for i in 0..between {
+            out.push((if i + 1 < between { 60u64 } else { last }).to_u8())
+            let units = d.below(3)
+            out.push(units.to_u8())
+            fill(mut out, mut d, 6 + 8 * units)
+        }
+    } else {
+        let words = d.below(4)
+        out.push((0x45 + words).to_u8())
+        out.push(0)
+        put16(mut out, size)
+        out.push_bytes([0, 1, 0, 0, 64])
+        out.push(last.to_u8())
+        noise(mut out, mut d, 10)
+        fill(mut out, mut d, 4 * words)
+    }
+    put16(mut out, [53u64, 5353, 5355, 80][d.below(4)])
+    put16(mut out, d.roll() & 0xffff)
+    if last == 17 { put16(mut out, 50 + d.below(100)); noise(mut out, mut d, 2) }
+    if last == 6 { noise(mut out, mut d, 8); out.push(0x80); noise(mut out, mut d, 7) }
+    if last == 6 { fill(mut out, mut d, 12); put16(mut out, 20 + d.below(60)) }
+    message(mut out, mut d)
+    out
+}
+
+/// A DNS message with a few records, whose names point all over the place.
+fn message(mut out: Vec<u8>, mut d: Dice) {
+    let kinds: [u64; 20] = [
+        1, 2, 5, 6, 12, 15, 16, 28, 33, 35, 41, 43, 46, 47, 48, 50, 52, 65, 257, 44
+    ]
+    put16(mut out, 7)
+    put16(mut out, 0x8180)
+    put16(mut out, 1)
+    for _ in 0..3 { put16(mut out, d.below(4)) }
+    out.push_bytes([1, 'z', 0, 0, 1, 0, 1])
+    for _ in 0..d.below(8) {
+        let pointer: u64 = if d.below(4) > 0 { 12 } else { d.below(80) }
+        for _ in 0..d.below(3) { out.push(1); out.push('a') }
+        if d.below(2) == 0 { out.push(0) } else { put16(mut out, 0xc000 | pointer) }
+        put16(mut out, kinds[d.below(20)])
+        put16(mut out, 1)
+        if d.below(4) > 0 {
+            let n = d.below(30)
+            noise(mut out, mut d, 4)
+            put16(mut out, n)
+            fill(mut out, mut d, n)
+        }
+    }
+}
+
+fn damage(mut b: Vec<u8>, mut d: Dice) {
+    for _ in 0..d.below(4) {
+        let i = d.below(b.len())
+        b[i] = if d.below(2) == 0 { d.roll().to_u8() } else { b[i] ^ (1u8 << d.below(8).to_u8()) }
+    }
+    if d.below(3) == 0 { b.truncate(d.below(b.len() + 1)) }
+}
+
+/// Reads everything there is in a layer, up to its first fault. Names are only read as labels,
+/// as their text needs memory.
+fn read_all(
+    t: centrifuge.Tube, b: [u8], i: u64, mut n: Tally
+) fails { centrifuge.Fault } {
+    let l = t.layer(i)
+    if t.check(b, i) is .Good { n.read += 1 }
+    match l.kind {
+        .Ipv4 => {
+            let o = centrifuge.Ipv4.of(l.of(b))?.options()
+            while o.next()? is .Some(_) { n.read += 1 }
+        }
+        .HopByHop | .Destination => {
+            let o = centrifuge.Ipv6Options.of(l.of(b))?
+            while o.next()? is .Some(_) { n.read += 1 }
+        }
+        .Tcp => {
+            let o = centrifuge.Tcp.of(l.of(b))?.options()
+            while o.next()? is .Some(_) { n.read += 1 }
+        }
+        .Dns => {
+            let d = centrifuge.Dns.of(l.of(b))?
+            let records = d.records()
+            while records.next()? is .Some(r) {
+                let name = d.labels(r.name)
+                let size: u64 = 0
+                while name.next()? is .Some(label) { size += label.len() + 1 }
+                assert size < 255
+                read_data(d, r, mut n) catch {
+                    centrifuge.Fault { .. } => { n.faults += 1 }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_data(
+    d: centrifuge.Dns, r: centrifuge.Record, mut n: Tally
+) fails { centrifuge.Fault } {
+    if r.section is .Question { return }
+    match d.data(r)? {
+        .Text(t) => { let x = t; while x.next()? is .Some(_) { n.read += 1 } }
+        .Extended(e) => { let x = e.options; while x.next()? is .Some(_) { n.read += 1 } }
+        .Service { parameters, .. } => {
+            let x = parameters
+            while x.next()? is .Some(_) { n.read += 1 }
+        }
+        .NextName { kinds, .. } => { let x = kinds; while x.next()? is .Some(_) { n.read += 1 } }
+        .NextHash { kinds, .. } => { let x = kinds; while x.next()? is .Some(_) { n.read += 1 } }
+        _ => {}
+    }
+    n.read += 1
+}
+
+@budget(max_heap_allocs: 0)
+fn spin_all(b: [u8], wire: u64, mut t: centrifuge.Tube, mut n: Tally) {
+    centrifuge.spin(b, wire, .Ethernet, mut t)
+    for i in 0..t.len() {
+        read_all(t, b, i, mut n) catch { centrifuge.Fault { .. } => { n.faults += 1 } }
+    }
+}
+
+test "damaged frames: layers nest, all can be read, and nothing is allocated" (seed: u64) {
+    let d = Dice { state: seed }
+    let t = centrifuge.Tube.new()
+    let n = Tally {}
+    let (deep, dns, bad): (u64, u64, u64) = (0, 0, 0)
+    for _ in 0..ROUNDS {
+        let b = packet(mut d)
+        damage(mut b, mut d)
+        spin_all(b, b.len() + d.below(2) * d.below(50), mut t, mut n)
+        let (from, to): (u64, u64) = (0, b.len())
+        for i in 0..t.len() {
+            let l = t.layer(i)
+            assert l.at == from
+            assert l.at <= l.body && l.body <= l.end && l.end <= to
+            from = l.body
+            to = l.end
+        }
+        if t.len() >= 4 { deep += 1 }
+        if t.find(.Dns) is .Some(_) { dns += 1 }
+        if t.stop() is .Bad(f) { bad += 1; assert f.at <= b.len() }
+    }
+    assert deep > ROUNDS / 20 && dns > ROUNDS / 50 && bad > ROUNDS / 50
+    assert n.read > ROUNDS / 4 && n.faults > ROUNDS / 20
+}
+
+/// The start of a pcap file, or of a pcapng file, with pieces of noise that look like its parts.
+fn noisy_file(mut d: Dice, old: bool) -> Vec<u8> {
+    let b: Vec<u8> = if old {
+        [0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0]
+    } else {
+        [
+            0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, 0x4d, 0x3c, 0x2b, 0x1a, 1, 0, 0, 0, 255, 255
+            255, 255, 255, 255, 255, 255, 28, 0, 0, 0, 1, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0
+            0, 0, 20, 0, 0, 0
+        ]
+    }
+    for _ in 0..d.below(8) {
+        let n = 4 * (1 + d.below(12))
+        if old {
+            noise(mut b, mut d, 8)
+            b.push_bytes([n.to_u8(), 0, 0, 0, n.to_u8(), 0, 0, 0])
+            noise(mut b, mut d, n)
+            continue
+        }
+        b.push_bytes([6, 0, 0, 0, (n + 32).to_u8(), 0, 0, 0, (d.below(9) / 8).to_u8(), 0, 0, 0])
+        noise(mut b, mut d, 8)
+        b.push_bytes([n.to_u8(), 0, 0, 0, n.to_u8(), 0, 0, 0])
+        noise(mut b, mut d, n)
+        b.push_bytes([(n + 32).to_u8(), 0, 0, 0])
+    }
+    b
+}
+
+test "damaged capture files: reading always ends, inside the file" (seed: u64) {
+    let d = Dice { state: seed }
+    let (frames, faults): (u64, u64) = (0, 0)
+    for round in 0..ROUNDS {
+        let b = noisy_file(mut d, round % 2 == 0)
+        damage(mut b, mut d)
+        let opened = try centrifuge.Capture.open(b)
+        if opened.is_err() { faults += 1; continue }
+        let c = centrifuge.Capture.open(b)?
+        let last: u64 = 0
+        let ended = false
+        for _ in 0..=b.len() {
+            match try c.next(b) {
+                .Ok(.Some(x)) => {
+                    assert x.at >= last && x.at <= x.end && x.end <= b.len()
+                    last = x.end
+                    frames += 1
+                }
+                .Ok(.None) => { ended = true; break }
+                .Err(_) => faults += 1
+            }
+        }
+        assert ended
+    }
+    assert frames > ROUNDS && faults > ROUNDS / 20
+}

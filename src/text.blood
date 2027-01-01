@@ -1,0 +1,57 @@
+/// Addresses as people write them.
+namespace centrifuge
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// Six bytes as `00:1b:21:3c:9d:f8`, or any other number of them in the same way.
+pub fn write_mac(a: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..a.len() {
+        if i > 0 { out.push_byte(':') }
+        out.push_byte(HEX[(a[i] >> 4).to_u64()])
+        out.push_byte(HEX[(a[i] & 15).to_u64()])
+    }
+}
+
+pub fn write_ipv4(a: [u8], mut out: std.bytes.Bytes) requires a.len() == 4 {
+    for i in 0..4 {
+        if i > 0 { out.push_byte('.') }
+        out.push_u64(a[i].to_u64())
+    }
+}
+
+priv fn write_group(x: u16, mut out: std.bytes.Bytes) {
+    let started = false
+    for shift in [12u16, 8, 4, 0] {
+        let digit = (x >> shift) & 15
+        if digit != 0 || shift == 0 { started = true }
+        if started { out.push_byte(HEX[digit.to_u64()]) }
+    }
+}
+
+/// Where the longest run of zero groups starts and ends. The first wins, and one is too short.
+priv fn longest_gap(a: [u8]) -> (u64, u64) {
+    let best: (u64, u64) = (8, 8)
+    let size: u64 = 1
+    let start: u64 = 0
+    for i in 0..8 {
+        if std.bytes.load_u16_be(a, 2 * i) != 0 { start = i + 1; continue }
+        if i + 1 - start > size { size = i + 1 - start; best = (start, i + 1) }
+    }
+    best
+}
+
+/// The one form that RFC 5952 recommends.
+pub fn write_ipv6(a: [u8], mut out: std.bytes.Bytes) requires a.len() == 16 {
+    let (from, to) = longest_gap(a)
+    let i: u64 = 0
+    // IPv4 addresses inside IPv6 ones are written as IPv4.
+    let mapped = from == 0 && to == 5 && std.bytes.load_u16_be(a, 10) == 0xffff
+    let groups: u64 = if mapped { 6 } else { 8 }
+    while i < groups {
+        if i == from { out.push_str("::"); i = to; continue }
+        if i > 0 && i != to { out.push_byte(':') }
+        write_group(std.bytes.load_u16_be(a, 2 * i), mut out)
+        i += 1
+    }
+    if mapped { out.push_byte(':'); write_ipv4(a[12..16], mut out) }
+}

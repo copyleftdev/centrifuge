@@ -1,0 +1,57 @@
+/// Goes over the Ethernet frames of a capture file again and again, in memory, and prints the best
+/// time for one frame: for the layers alone, and with the checksums of IP, TCP, UDP and ICMP too.
+namespace centrifuge_bench
+
+const ROUNDS: u64 = 200
+const WORK: u64 = 200_000
+
+pub fn main()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, centrifuge.Fault }
+{
+    let file = std.sys.Fs.read(std.os.args()[0])?
+    let c = centrifuge.Capture.open(file)?
+    let frames: Vec<centrifuge.Frame> = []
+    let size: u64 = 0
+    while c.next(file)? is .Some(f) {
+        size += f.end - f.at
+        frames.push(f)
+    }
+    let passes = WORK / frames.len() + 1
+    let layers = best(file, frames, passes, false)
+    let sums = best(file, frames, passes, true)
+    std.sys.Stdio.write_out("""
+        ${frames.len()} frames of ${size / frames.len()} bytes
+        layers ${layers / 10}.${layers % 10} ns
+        layers and checksums ${sums / 10}.${sums % 10} ns
+
+        """)?
+}
+
+/// The best time for one frame, in tenths of a nanosecond.
+fn best(file: [u8], frames: Vec<centrifuge.Frame>, passes: u64, sums: bool) -> u64 {
+    let least = std.u64.MAX
+    let t = centrifuge.Tube.new()
+    for _ in 0..ROUNDS {
+        let start = std.perf.now_ns()
+        let n: u64 = 0
+        for _ in 0..passes {
+            for f in frames {
+                let b = file[f.at..f.end]
+                centrifuge.spin(b, f.wire, .Ethernet, mut t)
+                n += t.len()
+                if sums { n += check(t, b) }
+            }
+        }
+        let _ = n.black_box()
+        let spent = (std.perf.now_ns() - start) * 10 / (passes * frames.len())
+        least = std.num.min(least, spent)
+    }
+    least
+}
+
+fn check(t: centrifuge.Tube, b: [u8]) -> u64 {
+    let good: u64 = 0
+    for i in 0..t.len() { if t.check(b, i) is .Good { good += 1 } }
+    good
+}

@@ -1,0 +1,9 @@
+/// Prints what is in capture files, field by field.
+Package {
+    name: "centrifuge_spin"
+    version: "0.1.0"
+    src: "src"
+    entry: "centrifuge_spin.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "centrifuge", source: .Path { path: "../.." }, caps: [] }]
+}

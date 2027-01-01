@@ -1,0 +1,59 @@
+/// Tests of DNS names and records, above all of messages made to do harm.
+namespace centrifuge.dns_tests
+
+/// A message with one question, whose name is these bytes.
+fn message(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    out.push_bytes(name)
+    out
+}
+
+fn text(b: [u8], at: u64) -> str fails { centrifuge.Fault } {
+    let out = std.bytes.Bytes.new()
+    centrifuge.Dns.of(b)?.write_name(at, mut out)?
+    out.to_str() ?? "not text"
+}
+
+test "names: pointers, the root, and bytes that need care" {
+    let m = message(b"\x01a\x00\x02bc\xc0\x0c\x03x.y\x01\\\x01\x07\x00\x00")
+    assert text(m, 12)? == "a"
+    assert text(m, 15)? == "bc.a"
+    assert text(m, 20)? == r"x\.y.\\.\007"
+    assert text(m, m.len() - 1)? == "."
+}
+
+test "a pointer that doesn't go back is refused" {
+    // To itself, forward, and two that point to each other.
+    for name in [b"\xc0\x0c\x00\x00", b"\xc0\x0e\x01a", b"\xc0\x0e\xc0\x0c"] {
+        assert (try text(message(name), 12)) is .Err(centrifuge.Fault { why: .Value, .. })
+    }
+}
+
+test "a name is at most 255 bytes, also through pointers" {
+    let b: Vec<u8> = []
+    for _ in 0..127 { b.push_bytes(b"\x01a") }
+    b.push(0)
+    let m = message(b)
+    assert text(m, 12)?.len() == 253
+    let last = m.len()
+    m.push_bytes(b"\x01b\xc0\x0c")
+    assert (try text(m, last)) is .Err(centrifuge.Fault { why: .Value, .. })
+}
+
+test "a record is refused if its data doesn't fit its type" {
+    // An A record with 4 and then with 5 bytes.
+    let m = message(b"\x00\x00\x01\x00\x01\x00\x00\x00\x09\x00\x04\x01\x02\x03\x04")
+    m[5] = 0
+    m[7] = 1
+    let d = centrifuge.Dns.of(m)?
+    let records = d.records()
+    let .Some(r) = records.next()? else { assert false; return }
+    assert r.life == 9 && r.section is .Answer
+    assert (d.data(r)? is .Address(a) && a.len() == 4 && a[3] == 4)
+    m[22] = 5
+    m.push(5)
+    let wrong = centrifuge.Dns.of(m)?
+    let more = wrong.records()
+    let .Some(s) = more.next()? else { assert false; return }
+    assert (try wrong.data(s)) is .Err(centrifuge.Fault { why: .Value, at: 27 })
+}

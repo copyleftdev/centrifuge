@@ -1,0 +1,24 @@
+/// Separates packets into their layers, without copying them and without trusting them.
+namespace centrifuge
+
+/// Why some bytes aren't what they should be.
+@derive(Copy, Eq, std.Show)
+pub enum Why {
+    /// The bytes end before the thing does.
+    Short
+    /// A field has a value that can't be, or that another field contradicts.
+    Value
+}
+
+/// What is wrong, and how far into the bytes that were given.
+@derive(Copy, Eq, std.Show)
+pub struct Fault {
+    pub why: Why
+    pub at: u64
+}
+
+/// Fails unless there are at least `need` bytes.
+@inline(always)
+pub fn expect_bytes(b: [u8], need: u64) fails { Fault } {
+    if b.len() < need { fail Fault { why: .Short, at: b.len() } }
+}

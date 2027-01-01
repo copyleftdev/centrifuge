@@ -1,0 +1,9 @@
+/// Measures how fast frames are separated into layers.
+Package {
+    name: "centrifuge_bench"
+    version: "0.1.0"
+    src: "src"
+    entry: "centrifuge_bench.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "centrifuge", source: .Path { path: "../.." }, caps: [] }]
+}
