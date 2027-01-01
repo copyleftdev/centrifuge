@@ -1,0 +1,279 @@
+/// Puts IP packets back together that were sent in fragments.
+///
+/// All memory is taken once, and there is room for a fixed number of packets. Fragments that don't
+/// agree on the same bytes are a way to show an observer something else than the receiver sees. No
+/// rule can tell what a given receiver makes of them, so such a packet is refused.
+namespace centrifuge
+
+@derive(Copy)
+pub struct FragmentLimits {
+    /// Packets in the making. Each takes about 64 KiB, so this is the 4 MiB that Linux allows too.
+    pub packets: u64 = 64
+    /// Nanoseconds after which a packet that isn't complete is given up (RFC 8200, 4.5).
+    pub life: u64 = 60_000_000_000
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Mended {
+    /// The frame has no fragment. Use it as it is.
+    Unbroken
+    Waiting
+    /// That was the last piece. `Fragments.packet` has the packet until the next `add`.
+    Packet
+    Refused(Refusal)
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Refusal {
+    /// The capture has only a part of the fragment.
+    Cut
+    /// A length that no fragment can have here.
+    Length
+    /// Fragments of this packet say different things about the same bytes.
+    Conflict
+    /// Fragments of this IPv6 packet overlap, which RFC 8200 forbids even if they agree.
+    Overlap
+    /// The packet would be longer than a packet can be.
+    Size
+    /// The headers before the fragments are longer than `HEADERS_MAX`.
+    Headers
+}
+
+/// Room for the headers that come before the data.
+pub const HEADERS_MAX: u64 = 512
+const DATA_MAX: u64 = 65_536
+const ROOM: u64 = 66_048
+/// Words of 64 blocks of 8 bytes.
+const WORDS: u64 = 128
+const PACKET_MAX: u64 = 65_535
+
+@derive(Copy)
+priv struct Making {
+    used: bool = false
+    refused: Option<Refusal> = .None
+    key: [u8; 40] = [0; 40]
+    since: u64 = 0
+    /// How many blocks are here.
+    have: u64 = 0
+    /// The end of the last data, and of all data once the last fragment came.
+    reach: u64 = 0
+    ended: bool = false
+    /// The size of the headers, once the first fragment came.
+    headers: u64 = 0
+}
+
+/// One fragment of a frame. Places are in the frame.
+@derive(Copy)
+priv struct Piece {
+    key: [u8; 40]
+    six: bool
+    headers: u64
+    data: u64
+    end: u64
+    offset: u64
+    more: bool
+    /// Where the number is that says what follows, and what it is to be.
+    follows_at: u64
+    follows: u8
+}
+
+pub struct Fragments {
+    priv life: u64
+    priv making: Vec<Making>
+    priv bytes: Vec<u8>
+    priv marks: Vec<u64>
+    priv from: u64 = 0
+    priv to: u64 = 0
+    priv evicted: u64 = 0
+}
+
+pub fn Fragments.new(
+    l: FragmentLimits
+) -> Fragments requires l.packets > 0 && l.packets <= 65_536 {
+    Fragments {
+        life: l.life, making: Vec.filled(l.packets, Making {})
+        bytes: Vec.filled(l.packets * ROOM, 0), marks: Vec.filled(l.packets * WORDS, 0)
+    }
+}
+
+/// The packet that the last `add` completed: an IP header and all that follows, for `Link.Raw`.
+pub fn Fragments.packet(f: Fragments) -> [u8] { f.bytes[f.from..f.to] }
+
+/// How many packets were given up early because there was no room.
+pub fn Fragments.evictions(f: Fragments) -> u64 { f.evicted }
+
+/// Takes the fragment in `frame`, if there is one. `tube` is what `spin` found in this frame, and
+/// `now` its time in nanoseconds.
+pub fn Fragments.add(mut f: Fragments, frame: [u8], tube: Tube, now: u64) -> Mended {
+    f.from = 0
+    f.to = 0
+    let found = find_piece(frame, tube) catch { Broken { why } => return .Refused(why) }
+    let .Some(p) = found else { return .Unbroken }
+    let size = p.end - p.data
+    if size == 0 || (p.more && size % 8 != 0) { return .Refused(.Length) }
+    let n = f.slot(p.key, now)
+    if f.making[n].refused is .Some(why) { return .Refused(why) }
+    let problem = f.place(frame, p, n)
+    if problem is .Some(why) {
+        // It stays, so that the rest of its fragments don't make a new one.
+        f.making[n].refused = problem
+        return .Refused(why)
+    }
+    let m = f.making[n]
+    if !m.ended || m.headers == 0 || m.have != (m.reach + 7) / 8 { return .Waiting }
+    f.finish(n, p.six)
+}
+
+@derive(Copy)
+priv struct Broken { why: Refusal }
+
+/// The outermost fragment of a frame.
+priv fn find_piece(frame: [u8], tube: Tube) -> Option<Piece> fails { Broken } {
+    for i in 0..tube.len() {
+        let l = tube.layer(i)
+        if l.kind is .Ipv4 {
+            let p = Ipv4.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
+            if p.more() || p.offset() != 0 { return .Some(piece4(p, l)?) }
+        }
+        if l.kind is .Fragment && i > 0 {
+            let g = Fragment.of(frame[l.at..l.end]) catch { Fault { .. } => return .None }
+            // A single fragment that is the whole packet is allowed (RFC 6946).
+            if g.more() || g.offset() != 0 { return .Some(piece6(frame, tube, i, g)?) }
+        }
+    }
+    .None
+}
+
+priv fn piece4(p: Ipv4, l: Layer) -> Piece fails { Broken } {
+    let length = p.length().to_u64()
+    if length == 0 { fail Broken { why: .Length } }
+    if l.end - l.at != length { fail Broken { why: .Cut } }
+    let key: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut key[0..4], p.source())
+    let _ = std.slice.copy_bytes(mut key[16..20], p.target())
+    std.bytes.store_u16_be_slice(mut key, 32, p.id())
+    key[36] = p.protocol()
+    key[37] = 4
+    Piece {
+        key, six: false, headers: l.at, data: l.body, end: l.end, offset: p.offset()
+        more: p.more(), follows_at: l.at + 9, follows: p.protocol()
+    }
+}
+
+priv fn piece6(frame: [u8], tube: Tube, i: u64, g: Fragment) -> Piece fails { Broken } {
+    let l = tube.layer(i)
+    let n = i
+    while n > 0 && !(tube.layer(n).kind is .Ipv6) { n -= 1 }
+    let ip = tube.layer(n)
+    if !(ip.kind is .Ipv6) { fail Broken { why: .Length } }
+    let p = Ipv6.of(frame[ip.at..ip.end]) catch { Fault { .. } => fail Broken { why: .Cut } }
+    if p.length() == 0 { fail Broken { why: .Length } }
+    if ip.cut { fail Broken { why: .Cut } }
+    if l.at - ip.at > HEADERS_MAX { fail Broken { why: .Headers } }
+    let key: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_bytes(mut key[0..16], p.source())
+    let _ = std.slice.copy_bytes(mut key[16..32], p.target())
+    std.bytes.store_u32_be_slice(mut key, 32, g.id())
+    key[37] = 6
+    let before = tube.layer(i - 1)
+    Piece {
+        key, six: true, headers: ip.at, data: l.at + FRAGMENT_SIZE, end: ip.end
+        offset: g.offset(), more: g.more(), follows: g.follows()
+        follows_at: before.at + (if before.kind is .Ipv6 { 6 } else { 0 })
+    }
+}
+
+/// The place for the packet with this key: its own, a free one, or that of the oldest.
+priv fn Fragments.slot(mut f: Fragments, key: [u8; 40], now: u64) -> u64 {
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..f.making.len() {
+        let used = f.making[i].used
+        let since = f.making[i].since
+        if used && std.bytes.cmp(f.making[i].key, key) == .Equal {
+            if now <= since || now - since <= f.life { return i }
+            best = i
+            break
+        }
+        let age: u64 = if used { since + 1 } else { 0 }
+        if age < least { least = age; best = i }
+    }
+    let old = f.making[best]
+    if old.used && (now <= old.since || now - old.since <= f.life) { f.evicted += 1 }
+    f.making[best] = Making { used: true, key, since: now }
+    for w in best * WORDS..(best + 1) * WORDS { f.marks[w] = 0 }
+    best
+}
+
+priv fn Fragments.marked(f: Fragments, n: u64, block: u64) -> bool {
+    (f.marks[n * WORDS + block / 64] >> (block % 64)) & 1 == 1
+}
+
+/// Puts a piece where it goes, or says what is wrong with the packet.
+priv fn Fragments.place(mut f: Fragments, frame: [u8], p: Piece, n: u64) -> Option<Refusal> {
+    let size = p.end - p.data
+    let to = p.offset + size
+    if to > PACKET_MAX { return .Some(.Size) }
+    let m = f.making[n]
+    if m.ended && to > m.reach { return .Some(.Conflict) }
+    if !p.more && m.reach > to { return .Some(.Conflict) }
+    let first = p.offset / 8
+    let last = (to + 7) / 8
+    let seen: u64 = 0
+    let data = n * ROOM + HEADERS_MAX
+    for b in first..last {
+        if !f.marked(n, b) { continue }
+        seen += 1
+        let from = b * 8
+        let end = std.num.min(from + 8, to)
+        let here = f.bytes[data + from..data + end]
+        let sent = frame[p.data + from - p.offset..p.data + end - p.offset]
+        if !here.eq(sent) { return .Some(.Conflict) }
+    }
+    // The same fragment again is fine.
+    if p.six && seen != 0 && seen != last - first { return .Some(.Overlap) }
+    let _ = std.slice.copy_bytes(mut f.bytes[data + p.offset..data + to], frame[p.data..p.end])
+    for b in first..last { f.marks[n * WORDS + b / 64] |= 1u64 << (b % 64) }
+    f.making[n].have += last - first - seen
+    f.making[n].reach = std.num.max(m.reach, to)
+    if !p.more { f.making[n].ended = true }
+    if p.offset == 0 && m.headers == 0 { f.keep_headers(frame, p, n) }
+    .None
+}
+
+/// Keeps the headers right before the data, and makes them say what follows the fragment header.
+priv fn Fragments.keep_headers(mut f: Fragments, frame: [u8], p: Piece, n: u64) {
+    let end = if p.six { p.data - FRAGMENT_SIZE } else { p.data }
+    let size = end - p.headers
+    let at = n * ROOM + HEADERS_MAX - size
+    let _ = std.slice.copy_bytes(mut f.bytes[at..at + size], frame[p.headers..end])
+    f.bytes[at + p.follows_at - p.headers] = p.follows
+    f.making[n].headers = size
+}
+
+/// Gives the packet the lengths and flags that it has as a whole.
+priv fn Fragments.finish(mut f: Fragments, n: u64, six: bool) -> Mended {
+    let m = f.making[n]
+    let at = n * ROOM + HEADERS_MAX - m.headers
+    let length = m.reach + (if six { m.headers - IPV6_SIZE } else { m.headers })
+    if length > PACKET_MAX {
+        f.making[n].refused = .Some(.Size)
+        return .Refused(.Size)
+    }
+    f.from = at
+    f.to = at + m.headers + m.reach
+    f.making[n].used = false
+    seal(mut f.bytes[at..at + m.headers], length.to_u16(), six)
+    .Packet
+}
+
+priv fn seal(mut h: [u8], length: u16, six: bool) {
+    if six { std.bytes.store_u16_be_slice(mut h, 4, length); return }
+    std.bytes.store_u16_be_slice(mut h, 2, length)
+    // Only "don't fragment" and the reserved bit stay.
+    h[6] = h[6] & 0xc0
+    h[7] = 0
+    std.bytes.store_u16_be_slice(mut h, 10, 0)
+    let sum = checksum(h)
+    std.bytes.store_u16_be_slice(mut h, 10, sum)
+}

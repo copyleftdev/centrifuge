@@ -1,0 +1,460 @@
+/// Tests of fragments and streams, on a made-up network that loses, repeats and reorders packets.
+/// Whatever comes out is compared with what was sent.
+namespace centrifuge.mend_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+fn Dice.bytes(mut d: Dice, n: u64) -> Vec<u8> { [d.roll().to_u8() for _ in 0..n] }
+
+/// Delays every packet by fewer than `far` places, as networks do.
+fn shuffle(mut all: Vec<Vec<u8>>, mut d: Dice, far: u64) {
+    let due = [i + d.below(far) for i in 0..all.len()]
+    for i in 1..all.len() {
+        let j = i
+        while j > 0 && due[j - 1] > due[j] {
+            due.swap(j - 1, j)
+            all.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+fn be16(mut b: Vec<u8>, at: u64, x: u64) { b.put_u16_be(at, x.to_u16()) }
+
+fn ipv4(protocol: u8, id: u64, flags: u64, data: [u8], back: bool) -> Vec<u8> {
+    let b: Vec<u8> = [0x45, 0, 0, 0, 0, 0, 0, 0, 64, protocol, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    if back { b[15] = 2; b[19] = 1 }
+    be16(mut b, 2, 20 + data.len())
+    be16(mut b, 4, id)
+    be16(mut b, 6, flags)
+    let sum = centrifuge.checksum(b)
+    be16(mut b, 10, sum.to_u64())
+    b.push_bytes(data)
+    b
+}
+
+/// A packet, or one of its fragments, which has a fragment header after an empty options header.
+fn ipv6(id: u64, flags: Option<u64>, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(40, 7)
+    b[0] = 0x60
+    b[6] = 60
+    b.push_bytes([if flags is .Some(_) { 44 } else { 17 }, 0, 1, 4, 0, 0, 0, 0])
+    if flags is .Some(x) {
+        b.push_bytes([17, 0, 0, 0, 0, 0, 0, 0])
+        be16(mut b, 50, x)
+        be16(mut b, 54, id)
+    }
+    b.push_bytes(data)
+    be16(mut b, 4, b.len() - 40)
+    b
+}
+
+priv fn fragment(six: bool, id: u64, from: u64, data: [u8], more: bool) -> Vec<u8> {
+    let bit: u64 = if more { 1 } else { 0 }
+    if six { return ipv6(id, .Some(from | bit), data) }
+    ipv4(17, id, (bit << 13) | (from / 8), data, false)
+}
+
+fn mend(
+    mut f: centrifuge.Fragments, mut t: centrifuge.Tube, b: [u8], now: u64
+) -> centrifuge.Mended {
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    f.add(b, t, now)
+}
+
+/// Cuts data into fragments, with some twice. IPv4 may have some that overlap.
+fn fragments(mut d: Dice, six: bool, id: u64, data: [u8], mut out: Vec<Vec<u8>>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 8 * (1 + d.below(40)), data.len())
+        let b = fragment(six, id, at, data[at..end], end < data.len())
+        if d.below(4) == 0 { out.push(b.clone()) }
+        out.push(move b)
+        if !six && d.below(4) == 0 && at >= 8 {
+            out.push(fragment(six, id, at - 8, data[at - 8..end], end < data.len()))
+        }
+        at = end
+    }
+}
+
+test "fragments: whatever the order, the packet is the one that was sent" (seed: u64) {
+    let d = Dice { state: seed }
+    let t = centrifuge.Tube.new()
+    let f = centrifuge.Fragments.new(.{ packets: 8 })
+    let whole: u64 = 0
+    for round in 0..40 {
+        let six = round % 2 == 0
+        let sent = [d.bytes(400 + d.below(3_000)) for _ in 0..3]
+        let all: Vec<Vec<u8>> = []
+        for i in 0..3 { fragments(mut d, six, round * 3 + i, sent[i], mut all) }
+        shuffle(mut all, mut d, 30)
+        let done: [u64; 3] = [0; 3]
+        for b in all {
+            let r = mend(mut f, mut t, b, round)
+            if !(r is .Packet) { assert r is .Waiting; continue }
+            let id = std.bytes.load_u16_be(b, if six { 54 } else { 4 }).to_u64()
+            let i = id - round * 3
+            let want = if six { ipv6(0, .None, sent[i]) } else {
+                ipv4(17, id, 0, sent[i], false)
+            }
+            assert f.packet().eq(want)
+            done[i] += 1
+        }
+        for i in 0..3 { assert done[i] >= 1; whole += done[i] }
+    }
+    assert whole >= 120
+}
+
+test "fragments that disagree are refused, and stay so" {
+    let t = centrifuge.Tube.new()
+    let data: Vec<u8> = Vec.filled(24, 1)
+    let other: Vec<u8> = Vec.filled(24, 2)
+    for six in [false, true] {
+        let f = centrifuge.Fragments.new(.{ packets: 2 })
+        assert mend(mut f, mut t, fragment(six, 9, 0, data, true), 0) is .Waiting
+        assert mend(mut f, mut t, fragment(six, 9, 0, other, true), 0) is .Refused(.Conflict)
+        assert mend(mut f, mut t, fragment(six, 9, 24, data, false), 0) is .Refused(.Conflict)
+        // Another one that only overlaps, with the same bytes.
+        assert mend(mut f, mut t, fragment(six, 8, 0, data, true), 0) is .Waiting
+        let r = mend(mut f, mut t, fragment(six, 8, 16, data, false), 0)
+        assert r == (if six { .Refused(.Overlap) } else { .Packet })
+        // An end before data that is here already, and data after the end.
+        assert mend(mut f, mut t, fragment(six, 6, 48, data, true), 0) is .Waiting
+        assert mend(mut f, mut t, fragment(six, 6, 24, data, false), 0) is .Refused(.Conflict)
+        assert mend(mut f, mut t, fragment(six, 7, 24, data, false), 0) is .Waiting
+        assert mend(mut f, mut t, fragment(six, 7, 48, data, false), 0) is .Refused(.Conflict)
+    }
+}
+
+test "fragments of impossible packets are refused" {
+    let t = centrifuge.Tube.new()
+    let data: Vec<u8> = Vec.filled(24, 1)
+    let f = centrifuge.Fragments.new(.{ packets: 2 })
+    for six in [false, true] {
+        assert mend(mut f, mut t, fragment(six, 1, 65_528, data, false), 0) is .Refused(.Size)
+        assert mend(mut f, mut t, fragment(six, 2, 0, data[..23], true), 0) is .Refused(.Length)
+        assert mend(mut f, mut t, fragment(six, 2, 8, data[..0], false), 0) is .Refused(.Length)
+        let b = fragment(six, 2, 0, data, true)
+        centrifuge.spin(b[..b.len() - 1], b.len(), .Raw, mut t)
+        assert f.add(b[..b.len() - 1], t, 0) is .Refused(.Cut)
+    }
+    assert mend(mut f, mut t, ipv4(17, 1, 0, data, false), 0) is .Unbroken
+    // With its header this is one byte more than a packet can have.
+    let most: Vec<u8> = Vec.filled(65_516, 1)
+    assert mend(mut f, mut t, fragment(false, 3, 0, most[..32_768], true), 0) is .Waiting
+    let rest = fragment(false, 3, 32_768, most[32_768..], false)
+    assert mend(mut f, mut t, rest, 0) is .Refused(.Size)
+}
+
+test "fragments are given up after their time, and the oldest when there is no room" {
+    let t = centrifuge.Tube.new()
+    let data: Vec<u8> = Vec.filled(24, 1)
+    let f = centrifuge.Fragments.new(.{ packets: 2, life: 10 })
+    assert mend(mut f, mut t, fragment(false, 1, 0, data, true), 0) is .Waiting
+    assert mend(mut f, mut t, fragment(false, 1, 24, data, false), 11) is .Waiting
+    assert f.evictions() == 0
+    assert mend(mut f, mut t, fragment(false, 2, 0, data, true), 12) is .Waiting
+    assert mend(mut f, mut t, fragment(false, 3, 0, data, true), 13) is .Waiting
+    assert f.evictions() == 1
+    assert mend(mut f, mut t, fragment(false, 1, 0, data, true), 14) is .Waiting
+    assert f.evictions() == 2
+    assert mend(mut f, mut t, fragment(false, 3, 24, data, false), 15) is .Packet
+}
+
+/// One TCP segment with a right checksum. `flags` are those of the header.
+fn segment(back: bool, seq: u32, ack: u32, flags: u8, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(20, 0)
+    be16(mut b, if back { 2 } else { 0 }, 4_000)
+    be16(mut b, if back { 0 } else { 2 }, 80)
+    b.put_u32_be(4, seq)
+    b.put_u32_be(8, ack)
+    b[12] = 0x50
+    b[13] = flags
+    b.push_bytes(data)
+    let p = ipv4(6, 0, 0, b, back)
+    let s = centrifuge.pseudo_header(p[12..16], p[16..20], 6, b.len()).add(b).finish()
+    be16(mut p, 36, s.to_u64())
+    p
+}
+
+const SYN: u8 = 2
+const ACK: u8 = 16
+const FIN: u8 = 1
+const RST: u8 = 4
+
+fn feed(mut s: centrifuge.Streams, mut t: centrifuge.Tube, b: [u8]) -> centrifuge.Turn {
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    match s.add(b, t) {
+        .Turn(x) => x
+        _ => { assert false; centrifuge.Turn { flow: 0, side: 0 } }
+    }
+}
+
+fn streams(connections: u64, buffers: u64, window: u64) -> centrifuge.Streams {
+    centrifuge.Streams.new(.{ connections, buffers, window }, [7; 16])
+}
+
+/// What the observer got of one direction, against what was sent.
+@derive(Copy)
+struct Reader { got: u64 = 0, skipped: u64 = 0 }
+
+/// Reads some or all of what is ready, and checks every byte of it.
+fn Reader.read(
+    mut r: Reader, mut s: centrifuge.Streams, flow: u64, sent: [u8], missed: [bool], most: u64
+) {
+    for _ in 0..1_000 {
+        let at = s.position(flow, 0)
+        let n = std.num.min(s.ready(flow, 0).len(), most)
+        assert s.ready(flow, 0)[..n].eq(sent[at..at + n])
+        s.consume(flow, 0, n)
+        r.got += n
+        if s.ready(flow, 0).len() > 0 { return }
+        let .Some(size) = s.hole(flow, 0) else { return }
+        // Only bytes that the capture doesn't have may be given up.
+        for i in at + n..at + n + size { assert missed[i] }
+        r.skipped += size
+        s.skip(flow, 0)
+    }
+    assert false
+}
+
+/// Sends `sent` in segments, some again and with other boundaries, each followed by what the
+/// receiver has acknowledged by then. The capture misses some of them, and says which bytes.
+fn talk(
+    mut d: Dice, sent: [u8], first: u32, misses: bool, mut missed: Vec<bool>
+) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < sent.len() {
+        let end = std.num.min(at + 1 + d.below(1_400), sent.len())
+        let miss = misses && d.below(12) == 0
+        for i in at..end { missed[i] = miss }
+        let number = first.wrapping_add(at.to_u32())
+        if !miss { all.push(segment(false, number, 1, ACK, sent[at..end])) }
+        if !misses && d.below(5) == 0 {
+            let from = at - std.num.min(at, d.below(2_000))
+            let to = std.num.min(from + 1 + d.below(1_400), sent.len())
+            all.push(segment(false, first.wrapping_add(from.to_u32()), 1, ACK, sent[from..to]))
+        }
+        at = end
+        if misses || d.below(3) == 0 {
+            all.push(segment(true, 1, first.wrapping_add(at.to_u32()), ACK, []))
+        }
+    }
+    all
+}
+
+test "streams: every byte comes out once, in order, whatever the network did" (seed: u64) {
+    let d = Dice { state: seed }
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 65_536)
+    for round in 0..20 {
+        let sent = d.bytes(1 + d.below(60_000))
+        // Half of them pass from the largest number to 0.
+        let high = 0xffff_ffffu64 - d.below(20_000)
+        let first = (if round % 2 == 0 { d.roll() } else { high }).to_u32()
+        let missed: Vec<bool> = Vec.filled(sent.len(), false)
+        let all = talk(mut d, sent, first, false, mut missed)
+        shuffle(mut all, mut d, 3)
+        let start = feed(mut s, mut t, segment(false, first.wrapping_sub(1), 0, SYN, []))
+        assert start.opened
+        let r = Reader {}
+        for b in all {
+            let turn = feed(mut s, mut t, b)
+            assert turn.flow == start.flow && !turn.opened && !turn.conflict && !turn.dropped
+            if d.below(3) > 0 { r.read(mut s, start.flow, sent, missed, 1 + d.below(5_000)) }
+        }
+        let last = first.wrapping_add(sent.len().to_u32())
+        let _ = feed(mut s, mut t, segment(false, last, 1, FIN | ACK, []))
+        r.read(mut s, start.flow, sent, missed, 100_000)
+        assert r.got == sent.len() && r.skipped == 0 && s.ended(start.flow, 0)
+        let _ = feed(mut s, mut t, segment(true, 1, last.wrapping_add(1), FIN | ACK, []))
+    }
+    assert s.evictions() == 0
+}
+
+test "streams: what the capture missed is a hole of just that size" (seed: u64) {
+    let d = Dice { state: seed }
+    let t = centrifuge.Tube.new()
+    let skipped: u64 = 0
+    for _ in 0..20 {
+        let s = streams(4, 4, 65_536)
+        let sent = d.bytes(10_000 + d.below(50_000))
+        let first = d.roll().to_u32()
+        let missed: Vec<bool> = Vec.filled(sent.len(), false)
+        let all = talk(mut d, sent, first, true, mut missed)
+        let flow = feed(mut s, mut t, segment(false, first.wrapping_sub(1), 0, SYN, [])).flow
+        let r = Reader {}
+        for b in all {
+            let turn = feed(mut s, mut t, b)
+            assert !turn.conflict && !turn.dropped
+            r.read(mut s, flow, sent, missed, 100_000)
+        }
+        let last = first.wrapping_add(sent.len().to_u32())
+        for _ in 0..5 { let _ = feed(mut s, mut t, segment(true, 1, last, ACK, [])) }
+        r.read(mut s, flow, sent, missed, 100_000)
+        let gone: u64 = 0
+        for m in missed { if m { gone += 1 } }
+        assert r.got + r.skipped == sent.len() && r.skipped == gone
+        skipped += gone
+    }
+    assert skipped > 0
+}
+
+test "streams: an acknowledgement that comes before its data makes no hole" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let n = feed(mut s, mut t, segment(false, 99, 0, SYN, [])).flow
+    for _ in 0..4 {
+        assert s.hole(n, 0) is .None
+        let _ = feed(mut s, mut t, segment(true, 1, 103, ACK, []))
+    }
+    assert s.hole(n, 0) is .Some(3)
+    let x = feed(mut s, mut t, segment(false, 100, 1, ACK, b"abc"))
+    assert x.fresh == 3 && s.hole(n, 0) is .None
+    assert s.ready(n, 0).eq(b"abc")
+}
+
+test "streams: an end that is acknowledged before it is seen makes no hole" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let n = feed(mut s, mut t, segment(false, 100, 1, ACK, b"abc")).flow
+    let _ = feed(mut s, mut t, segment(true, 1, 104, ACK, []))
+    let _ = feed(mut s, mut t, segment(false, 103, 1, FIN | ACK, []))
+    for _ in 0..5 { let _ = feed(mut s, mut t, segment(true, 1, 104, ACK, [])) }
+    assert s.hole(n, 0) is .None
+    s.consume(n, 0, 3)
+    assert s.ended(n, 0)
+}
+
+test "streams: when nothing more comes, all that is missing is told" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let n = feed(mut s, mut t, segment(false, 100, 1, ACK, b"ab")).flow
+    let _ = feed(mut s, mut t, segment(false, 105, 1, ACK, b"fg"))
+    let _ = feed(mut s, mut t, segment(false, 110, 1, FIN | ACK, []))
+    s.consume(n, 0, 2)
+    assert s.hole(n, 0) is .None
+    s.settle(n)
+    assert s.hole(n, 0) is .Some(3) && s.hole(n, 1) is .None
+    s.skip(n, 0)
+    assert s.ready(n, 0).eq(b"fg") && s.position(n, 0) == 5
+    s.consume(n, 0, 2)
+    assert s.hole(n, 0) is .Some(3)
+    s.skip(n, 0)
+    assert s.ended(n, 0) && s.hole(n, 0) is .None
+    // Without an end and without an acknowledgement, what is held tells where the hole ends.
+    let m = streams(4, 4, 1_024)
+    let k = feed(mut m, mut t, segment(false, 100, 1, ACK, b"ab")).flow
+    let _ = feed(mut m, mut t, segment(false, 105, 1, ACK, b"fg"))
+    m.consume(k, 0, 2)
+    m.settle(k)
+    assert m.hole(k, 0) is .Some(3)
+}
+
+test "streams: other bytes for the same place are reported, and the first stay" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let n = feed(mut s, mut t, segment(false, 99, 0, SYN, [])).flow
+    assert !feed(mut s, mut t, segment(false, 104, 1, ACK, b"efgh")).conflict
+    assert feed(mut s, mut t, segment(false, 102, 1, ACK, b"cdEf")).conflict
+    assert !feed(mut s, mut t, segment(false, 100, 1, ACK, b"ab")).conflict
+    assert s.ready(n, 0).eq(b"abcdefgh")
+    assert feed(mut s, mut t, segment(false, 101, 1, ACK, b"B")).conflict
+    // A single old byte right before the next one is how TCP asks whether somebody is there.
+    assert !feed(mut s, mut t, segment(false, 107, 1, ACK, b"\x00")).conflict
+}
+
+test "streams: a full window drops, and reading makes room" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 1, 1_024)
+    let data: Vec<u8> = Vec.filled(1_000, 5)
+    let n = feed(mut s, mut t, segment(false, 99, 0, SYN, [])).flow
+    for i in 0u64..50 {
+        let from = (100 + i * 1_000).to_u32()
+        assert !feed(mut s, mut t, segment(false, from, 1, ACK, data)).dropped
+        let x = feed(mut s, mut t, segment(false, from + 1_000, 1, ACK, data))
+        assert x.dropped && x.fresh == 24
+        s.consume(n, 0, 1_000)
+        assert s.ready(n, 0).len() == 24
+    }
+}
+
+test "streams: a reset or a new start is only believed if it fits" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let _ = feed(mut s, mut t, segment(false, 99, 0, SYN, []))
+    let _ = feed(mut s, mut t, segment(true, 499, 100, SYN | ACK, []))
+    assert !feed(mut s, mut t, segment(false, 90_000, 0, RST, [])).reset
+    assert !feed(mut s, mut t, segment(false, 7_000, 0, SYN, [])).opened
+    assert feed(mut s, mut t, segment(false, 100, 500, ACK, b"x")).fresh == 1
+    // The other end agrees that there is a new connection.
+    assert feed(mut s, mut t, segment(true, 9_000, 7_001, SYN | ACK, [])).opened
+    assert feed(mut s, mut t, segment(false, 7_001, 9_001, ACK, b"yz")).fresh == 2
+    assert feed(mut s, mut t, segment(true, 9_001, 7_003, RST, [])).reset
+    assert feed(mut s, mut t, segment(false, 20, 0, SYN, [])).opened
+}
+
+test "streams: a wrong checksum is refused" {
+    let t = centrifuge.Tube.new()
+    let s = streams(4, 4, 1_024)
+    let b = segment(false, 99, 0, ACK, b"abc")
+    b[41] ^= 1
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    assert s.add(b, t) is .BadSum
+}
+
+@budget(max_heap_allocs: 0)
+fn feed_all(mut s: centrifuge.Streams, mut t: centrifuge.Tube, all: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = 0
+    for b in all {
+        centrifuge.spin(b, b.len(), .Raw, mut t)
+        if s.add(b, t) is .Turn(x) {
+            n += x.fresh
+            for side in 0..2 {
+                // Some are left unread, so that buffers run out.
+                if x.flow % 3 == 0 { continue }
+                s.consume(x.flow, side, s.ready(x.flow, side).len())
+                if s.hole(x.flow, side) is .Some(_) { s.skip(x.flow, side) }
+            }
+        }
+    }
+    n
+}
+
+test "streams: noise never traps nor allocates, and the newest connections win" (seed: u64) {
+    let d = Dice { state: seed }
+    let t = centrifuge.Tube.new()
+    let s = streams(8, 3, 1_024)
+    let all: Vec<Vec<u8>> = []
+    for _ in 0..3_000 {
+        // A few connections, with numbers that are mostly near to each other.
+        let port = d.below(12)
+        let near = (1_000 + d.below(3_000)).to_u32()
+        let seq = if d.below(20) == 0 { d.roll().to_u32() } else { near }
+        let ack = if d.below(20) == 0 { d.roll().to_u32() } else { near + 500 }
+        let data = d.bytes(d.below(3) * d.below(700))
+        let flags: u8 = [ACK, ACK, ACK, ACK, SYN, FIN | ACK, RST, SYN | ACK][d.below(8)]
+        let back = d.below(2) == 0
+        let b = segment(back, seq, ack, flags, data)
+        // Without a checksum that fits, as the port is changed after it was made.
+        be16(mut b, if back { 22 } else { 20 }, 4_000 + port)
+        let tcp = b[20..].to_vec()
+        be16(mut tcp, 16, 0)
+        let sum = centrifuge.pseudo_header(b[12..16], b[16..20], 6, tcp.len()).add(tcp).finish()
+        be16(mut b, 36, sum.to_u64())
+        all.push(move b)
+    }
+    assert feed_all(mut s, mut t, all) > 10_000
+    assert s.evictions() > 100
+}

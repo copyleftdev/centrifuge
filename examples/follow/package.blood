@@ -1,0 +1,9 @@
+/// Prints what TCP connections and fragmented packets in a capture file carried.
+Package {
+    name: "centrifuge_follow"
+    version: "0.1.0"
+    src: "src"
+    entry: "centrifuge_follow.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "centrifuge", source: .Path { path: "../.." }, caps: [] }]
+}

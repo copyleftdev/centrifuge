@@ -1,0 +1,564 @@
+/// Puts the bytes of TCP connections back in order, from the packets that an observer sees.
+///
+/// All memory is taken once: a fixed number of connections, and a fixed number of buffers that they
+/// share. Only a direction that holds bytes has a buffer. When there is no room, the connection
+/// that was quiet the longest goes.
+///
+/// The first bytes to arrive for a place stay, and others that differ are reported. Nothing is
+/// guessed: if the capture misses bytes that the receiver has, the stream stops there with a hole,
+/// until its reader skips it.
+namespace centrifuge
+
+@derive(Copy)
+pub struct StreamLimits {
+    pub connections: u64 = 4_096
+    /// Each takes twice the window.
+    pub buffers: u64 = 256
+    /// How many bytes one direction can hold, read or not. The default is the largest window of a
+    /// connection that doesn't scale it. Faster ones need more when packets get lost.
+    pub window: u64 = 65_536
+}
+
+/// What a frame did to its connection. Read `side` of `flow` with `ready`.
+@derive(Copy, Eq, std.Show)
+pub struct Turn {
+    /// The number of the connection, below `connections`. Numbers are used again: see `opened`.
+    pub flow: u64
+    /// Which end sent this frame: 0 or 1, the same for the whole connection.
+    pub side: u64
+    /// This is a new connection. Forget what you know about the old one with this number.
+    pub opened: bool = false
+    /// How many more bytes are ready to read.
+    pub fresh: u64 = 0
+    /// Some bytes differ from those that came before for the same place. Somebody may be trying
+    /// to show you something else than the receiver sees.
+    pub conflict: bool = false
+    /// Some bytes had no room, and were left out.
+    pub dropped: bool = false
+    /// The sender ended the connection abruptly.
+    pub reset: bool = false
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Fed {
+    /// There is no TCP in this frame, or only a part of its header.
+    NotTcp
+    /// The checksum is wrong, so the receiver didn't take it either.
+    BadSum
+    Turn(Turn)
+}
+
+const NONE: u32 = 0xffff_ffff
+/// Places count from the first byte of a direction. They start here, so that there is room before.
+const START: u64 = 0x1_0000_0000
+/// The largest window that a connection can have (RFC 7323).
+const REACH_MAX: u64 = 0x4000_0000
+/// This many packets after the acknowledgement, bytes that weren't seen won't come any more. TCP
+/// itself takes 3 for a sign that a packet is lost and not just late (RFC 5681).
+const PATIENCE: u64 = 3
+
+@derive(Copy, Eq)
+priv struct Range { from: u64 = 0, to: u64 = 0 }
+
+/// One direction of a connection.
+@derive(Copy)
+priv struct Side {
+    started: bool = false
+    /// The sequence number of the first byte.
+    first: u32 = 0
+    /// The first byte that isn't read, and the first that isn't here.
+    read: u64 = START
+    next: u64 = START
+    /// Where the other end says that it has everything up to.
+    acked: u64 = START
+    late: u64 = 0
+    /// The end, once it is known, or 0.
+    fin: u64 = 0
+    buffer: u32 = NONE
+    /// The place of the buffer's first byte.
+    base: u64 = START
+    /// What is here after `next`, in order, with holes between.
+    count: u64 = 0
+    ranges: [Range; 16] = [Range {}; 16]
+}
+
+const RANGES_MAX: u64 = 16
+
+@derive(Copy)
+priv struct Connection {
+    key: [u8; 40] = [0; 40]
+    /// The next one with the same hash, or the next free one.
+    chain: u32 = NONE
+    older: u32 = NONE
+    newer: u32 = NONE
+    touched: u64 = 0
+    reset: bool = false
+    /// A new connection was asked for in the middle of this one, with this first number.
+    doubted: bool = false
+    doubt: u32 = 0
+    sides: [Side; 2] = [Side {}; 2]
+}
+
+pub struct Streams {
+    priv window: u64
+    priv hash: std.crypto.SipKey
+    priv heads: Vec<u32>
+    priv all: Vec<Connection>
+    priv free: u32 = 0
+    priv oldest: u32 = NONE
+    priv newest: u32 = NONE
+    priv clock: u64 = 0
+    priv bytes: Vec<u8>
+    /// The connection that has each buffer.
+    priv owners: Vec<u32>
+    priv evicted: u64 = 0
+}
+
+/// `key` must be secret and random, or others can make connections that are slow to find.
+pub fn Streams.new(l: StreamLimits, key: [u8; 16]) -> Streams
+    requires l.connections > 0 && l.connections <= 16_777_216
+    requires l.buffers > 0 && l.buffers <= 16_777_216
+    requires l.window >= 1_024 && l.window <= REACH_MAX
+{
+    let size: u64 = 1
+    while size < l.connections { size *= 2 }
+    let all: Vec<Connection> = Vec.filled(l.connections, Connection {})
+    for i in 0..l.connections - 1 { all[i].chain = (i + 1).to_u32() }
+    Streams {
+        window: l.window, hash: std.crypto.SipKey.from_bytes(key), heads: Vec.filled(size, NONE)
+        all, bytes: Vec.filled(l.buffers * l.window * 2, 0), owners: Vec.filled(l.buffers, NONE)
+    }
+}
+
+/// How many connections were forgotten because there was no room.
+pub fn Streams.evictions(s: Streams) -> u64 { s.evicted }
+
+/// The bytes that can be read now from one direction.
+pub fn Streams.ready(s: Streams, flow: u64, side: u64) -> [u8] {
+    let d = s.all[flow].sides[side]
+    if d.buffer == NONE { return s.bytes[0..0] }
+    let at = d.buffer.to_u64() * 2 * s.window
+    s.bytes[at + d.read - d.base..at + d.next - d.base]
+}
+
+/// Marks the first `n` bytes that are ready as read.
+pub fn Streams.consume(mut s: Streams, flow: u64, side: u64, n: u64) {
+    let d = s.all[flow].sides[side]
+    assert n <= d.next - d.read
+    s.all[flow].sides[side].read = d.read + n
+    s.tidy(flow, side)
+}
+
+/// How far into its direction the next byte to read is.
+pub fn Streams.position(s: Streams, flow: u64, side: u64) -> u64 {
+    s.all[flow].sides[side].read - START
+}
+
+/// Whether everything was read, and the sender said that there is no more.
+pub fn Streams.ended(s: Streams, flow: u64, side: u64) -> bool {
+    let d = s.all[flow].sides[side]
+    d.fin != 0 && d.read == d.fin
+}
+
+/// How many bytes are missing after those that are ready, if they won't come any more: the
+/// receiver has them, and the capture doesn't.
+///
+/// TCP acknowledges the end like one more byte. If the capture missed the segment that ended the
+/// stream, nothing tells the two apart, and the last hole is one too long.
+pub fn Streams.hole(s: Streams, flow: u64, side: u64) -> Option<u64> {
+    let d = s.all[flow].sides[side]
+    if d.late <= PATIENCE || d.confirmed() <= d.next { return .None }
+    .Some(d.after_hole() - d.next)
+}
+
+/// Up to where the receiver has the data. An acknowledgement also counts the end as a byte, and can
+/// come before the end is known.
+priv fn Side.confirmed(d: Side) -> u64 {
+    if d.fin != 0 { std.num.min(d.acked, d.fin) } else { d.acked }
+}
+
+priv fn Side.after_hole(d: Side) -> u64 {
+    let end = d.confirmed()
+    if d.count > 0 { std.num.min(d.ranges[0].from, end) } else { end }
+}
+
+/// Says that no more packets of this connection will come: the capture ended, or you stop waiting.
+/// Then `hole` also tells of what is missing before bytes that are here, and before a known end.
+pub fn Streams.settle(mut s: Streams, flow: u64) {
+    for side in 0..2 {
+        let d = s.all[flow].sides[side]
+        let end = std.num.max(d.acked, d.fin)
+        if d.count > 0 { end = std.num.max(end, d.ranges[d.count - 1].from) }
+        s.all[flow].sides[side].acked = end
+        if d.started { s.all[flow].sides[side].late = PATIENCE + 1 }
+    }
+}
+
+/// Goes on after the hole. Bytes before it that weren't read are gone.
+pub fn Streams.skip(mut s: Streams, flow: u64, side: u64) {
+    assert s.hole(flow, side) is .Some(_)
+    let to = s.all[flow].sides[side].after_hole()
+    s.all[flow].sides[side].next = to
+    s.all[flow].sides[side].read = to
+    absorb(mut s.all[flow].sides[side])
+    s.tidy(flow, side)
+}
+
+/// Gives the buffer back if there is nothing in it.
+priv fn Streams.tidy(mut s: Streams, flow: u64, side: u64) {
+    let d = s.all[flow].sides[side]
+    if d.read != d.next || d.count != 0 || d.buffer == NONE { return }
+    s.owners[d.buffer.to_u64()] = NONE
+    s.all[flow].sides[side].buffer = NONE
+}
+
+/// What one TCP segment says.
+@derive(Copy)
+priv struct Segment {
+    sequence: u32
+    acknowledged: u32
+    syn: bool
+    ack: bool
+    fin: bool
+    rst: bool
+    /// Where its data is in the frame.
+    at: u64
+    end: u64
+}
+
+/// Takes the TCP segment in `frame`, if there is one. `tube` is what `spin` found in this frame.
+pub fn Streams.add(mut s: Streams, frame: [u8], tube: Tube) -> Fed {
+    let i: u64 = 0
+    while i < tube.len() && !(tube.layer(i).kind is .Tcp) { i += 1 }
+    if i == tube.len() { return .NotTcp }
+    if tube.check(frame, i) is .Bad { return .BadSum }
+    let l = tube.layer(i)
+    let t = Tcp.of(frame[l.at..l.end]) catch { Fault { .. } => return .NotTcp }
+    let .Some(found) = flow_key(frame, tube, i, t) else { return .NotTcp }
+    let (key, side) = found
+    let g = Segment {
+        sequence: t.sequence(), acknowledged: t.acknowledged(), syn: t.syn(), ack: t.ack()
+        // Where the end is can't be known if some of the data isn't here.
+        fin: t.fin() && !l.cut, rst: t.rst(), at: l.at + t.size(), end: l.end
+    }
+    s.clock += 1
+    let turn = Turn { flow: 0, side }
+    turn.flow = s.find(key, mut turn.opened)
+    let n = turn.flow
+    if !turn.opened && s.starts_again(n, side, g) {
+        s.restart(n)
+        turn.opened = true
+    }
+    s.all[n].touched = s.clock
+    s.take(frame, g, mut turn)
+    .Turn(turn)
+}
+
+/// The addresses and ports with the lower end first, so that both directions have the same key, and
+/// which end sent this.
+priv fn flow_key(frame: [u8], tube: Tube, tcp: u64, t: Tcp) -> Option<([u8; 40], u64)> {
+    let n = tcp
+    while n > 0 {
+        n -= 1
+        let l = tube.layer(n)
+        let (size, version): (u64, u8) = match l.kind {
+            .Ipv4 => (4, 4)
+            .Ipv6 => (16, 6)
+            _ => (0, 0)
+        }
+        if size == 0 { continue }
+        let at = l.at + (if size == 4 { 12 } else { 8 })
+        let from = frame[at..at + size]
+        let to = frame[at + size..at + 2 * size]
+        let order = std.bytes.cmp(from, to)
+        let second = order is .Greater || (order is .Equal && t.source() > t.target())
+        let key: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_bytes(mut key[0..size], if second { to } else { from })
+        let _ = std.slice.copy_bytes(mut key[16..16 + size], if second { from } else { to })
+        std.bytes.store_u16_be_slice(mut key, 32, if second { t.target() } else { t.source() })
+        std.bytes.store_u16_be_slice(mut key, 34, if second { t.source() } else { t.target() })
+        key[36] = version
+        return .Some((key, if second { 1 } else { 0 }))
+    }
+    .None
+}
+
+/// Whether this is the start of another connection between the same ends.
+///
+/// Anybody can send a SYN with a wrong number into a connection, and its receiver ignores it. So
+/// while the old one goes on, it takes the answer of the other end to believe it.
+priv fn Streams.starts_again(mut s: Streams, n: u64, side: u64, g: Segment) -> bool {
+    if !g.syn || g.rst { return false }
+    let c = s.all[n]
+    let first = g.sequence.wrapping_add(1)
+    if c.sides[side].started && c.sides[side].first == first { return false }
+    if g.ack { return c.doubted && g.acknowledged == c.doubt }
+    if !c.sides[side].started { return false }
+    let closed = c.reset || (c.sides[0].fin != 0 && c.sides[1].fin != 0)
+    s.all[n].doubted = true
+    s.all[n].doubt = first
+    closed
+}
+
+/// How far `sequence` is after the first byte, near to what is expected next.
+priv fn Side.place(d: Side, sequence: u32) -> u64 {
+    let expected = d.first.wrapping_add((d.next - START).to_u32())
+    let ahead = sequence.wrapping_sub(expected)
+    if ahead < 0x8000_0000 { return d.next + ahead.to_u64() }
+    d.next - (expected.wrapping_sub(sequence)).to_u64()
+}
+
+priv fn Streams.take(mut s: Streams, frame: [u8], g: Segment, mut turn: Turn) {
+    let n = turn.flow
+    let side = turn.side
+    let first = if g.syn { g.sequence.wrapping_add(1) } else { g.sequence }
+    let c = s.all[n]
+    if g.rst {
+        let d = c.sides[side]
+        let at = d.place(g.sequence)
+        // Anybody can send one. The receiver only takes it if its number is in the window.
+        if !d.started || (at >= d.next && at <= d.next + s.window) {
+            s.all[n].reset = true
+            turn.reset = true
+        }
+        return
+    }
+    if !c.sides[side].started {
+        s.all[n].sides[side].started = true
+        s.all[n].sides[side].first = first
+    }
+    let before = s.all[n].sides[side].next
+    let at = s.all[n].sides[side].place(first)
+    if g.end > g.at { s.put(frame[g.at..g.end], at, mut turn) }
+    let end = at + g.end - g.at
+    let d = s.all[n].sides[side]
+    if g.fin && d.fin == 0 && end >= d.next && end <= d.next + s.window {
+        s.all[n].sides[side].fin = end
+    }
+    turn.fresh = s.all[n].sides[side].next - before
+    if g.ack { s.acknowledge(n, 1 - side, g.acknowledged) }
+    wait(mut s.all[n].sides[0])
+    wait(mut s.all[n].sides[1])
+}
+
+/// Notes what the receiver of this direction says that it has.
+priv fn Streams.acknowledge(mut s: Streams, n: u64, side: u64, number: u32) {
+    if !s.all[n].sides[side].started {
+        s.all[n].sides[side].started = true
+        s.all[n].sides[side].first = number
+        return
+    }
+    let d = s.all[n].sides[side]
+    let at = d.place(number)
+    if at > d.acked && at <= d.next + REACH_MAX { s.all[n].sides[side].acked = at }
+}
+
+/// Counts how long bytes that the receiver has are missing here.
+priv fn wait(mut d: Side) {
+    if d.confirmed() <= d.next { d.late = 0 } else if d.late <= PATIENCE { d.late += 1 }
+}
+
+/// Puts data at its place, as far as it is new and there is room.
+priv fn Streams.put(mut s: Streams, b: [u8], from: u64, mut turn: Turn) {
+    let n = turn.flow
+    let d = s.all[n].sides[turn.side]
+    let to = from + b.len()
+    if to <= d.next {
+        // One old byte, which may be any, asks whether the other end is still there.
+        let alive = b.len() == 1 && to == d.next
+        if !alive && d.buffer != NONE { turn.conflict = s.differs(d, b, from, d.read, d.next) }
+        return
+    }
+    let limit = d.read + s.window
+    if d.fin != 0 && d.fin < to { limit = std.num.min(limit, d.fin) }
+    let end = std.num.min(to, limit)
+    if end < to { turn.dropped = true }
+    let start = std.num.max(from, d.next)
+    if start >= end { return }
+    if d.buffer == NONE { s.borrow_buffer(n, turn.side) } else { s.make_room(n, turn.side, end) }
+    d = s.all[n].sides[turn.side]
+    if s.differs(d, b, from, d.read, d.next) { turn.conflict = true }
+    let at = start
+    for i in 0..d.count {
+        let r = d.ranges[i]
+        if r.to <= at { continue }
+        if r.from >= end { break }
+        if r.from > at { s.write(d, b, from, at, r.from) }
+        if s.differs(d, b, from, r.from, r.to) { turn.conflict = true }
+        at = r.to
+    }
+    if at < end { s.write(d, b, from, at, end) }
+    if start == d.next {
+        s.all[n].sides[turn.side].next = end
+        absorb(mut s.all[n].sides[turn.side])
+    } else if !insert(mut s.all[n].sides[turn.side], Range { from: start, to: end }) {
+        turn.dropped = true
+        s.tidy(n, turn.side)
+    }
+}
+
+/// Whether `b`, which starts at `from`, has other bytes than the buffer between two places.
+priv fn Streams.differs(s: Streams, d: Side, b: [u8], from: u64, low: u64, high: u64) -> bool {
+    let at = std.num.max(from, low)
+    let end = std.num.min(from + b.len(), high)
+    if at >= end { return false }
+    let home = d.buffer.to_u64() * 2 * s.window
+    let here = s.bytes[home + at - d.base..home + end - d.base]
+    !here.eq(b[at - from..end - from])
+}
+
+priv fn Streams.write(mut s: Streams, d: Side, b: [u8], from: u64, at: u64, end: u64) {
+    let home = d.buffer.to_u64() * 2 * s.window
+    let _ = std.slice.copy_bytes(
+        mut s.bytes[home + at - d.base..home + end - d.base], b[at - from..end - from]
+    )
+}
+
+/// Moves what isn't read to the start of the buffer, if `end` wouldn't fit. At least a window was
+/// read since the last time, so this costs no more than reading did.
+priv fn Streams.make_room(mut s: Streams, n: u64, side: u64, end: u64) {
+    let d = s.all[n].sides[side]
+    let size = 2 * s.window
+    if end - d.base <= size { return }
+    let home = d.buffer.to_u64() * size
+    let last = if d.count > 0 { d.ranges[d.count - 1].to } else { d.next }
+    std.slice.copy_within(
+        mut s.bytes[home..home + size], 0, d.read - d.base, last - d.read
+    )
+    s.all[n].sides[side].base = d.read
+}
+
+/// Takes a free buffer, or that of the connection that was quiet the longest.
+priv fn Streams.borrow_buffer(mut s: Streams, n: u64, side: u64) {
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..s.owners.len() {
+        let owner = s.owners[i]
+        if owner == NONE { best = i; least = 0; break }
+        let touched = s.all[owner.to_u64()].touched
+        if touched < least { least = touched; best = i }
+    }
+    let owner = s.owners[best]
+    if owner != NONE {
+        s.evicted += 1
+        // With a single buffer, both directions of one connection can want it.
+        if owner.to_u64() == n { s.empty_side(n, 1 - side) } else { s.forget(owner.to_u64()) }
+    }
+    s.owners[best] = n.to_u32()
+    s.all[n].sides[side].buffer = best.to_u32()
+    s.all[n].sides[side].base = s.all[n].sides[side].read
+}
+
+/// Takes the buffer of a direction away. Its bytes are as if they were never captured.
+priv fn Streams.empty_side(mut s: Streams, n: u64, side: u64) {
+    let d = s.all[n].sides[side]
+    if d.buffer != NONE { s.owners[d.buffer.to_u64()] = NONE }
+    s.all[n].sides[side].buffer = NONE
+    s.all[n].sides[side].next = d.read
+    s.all[n].sides[side].count = 0
+}
+
+/// Takes in the ranges that `next` has reached.
+priv fn absorb(mut d: Side) {
+    let passed: u64 = 0
+    while passed < d.count && d.ranges[passed].from <= d.next {
+        d.next = std.num.max(d.next, d.ranges[passed].to)
+        passed += 1
+    }
+    if passed == 0 { return }
+    for i in passed..d.count { d.ranges[i - passed] = d.ranges[i] }
+    d.count -= passed
+}
+
+/// Adds a range, and joins it with those that it touches. It fails if there are too many.
+priv fn insert(mut d: Side, r: Range) -> bool {
+    let low: u64 = 0
+    while low < d.count && d.ranges[low].to < r.from { low += 1 }
+    let high = low
+    let all = r
+    while high < d.count && d.ranges[high].from <= r.to {
+        all.from = std.num.min(all.from, d.ranges[high].from)
+        all.to = std.num.max(all.to, d.ranges[high].to)
+        high += 1
+    }
+    if high > low {
+        d.ranges[low] = all
+        for i in high..d.count { d.ranges[low + 1 + i - high] = d.ranges[i] }
+        d.count -= high - low - 1
+        return true
+    }
+    if d.count == RANGES_MAX { return false }
+    let i = d.count
+    while i > low { d.ranges[i] = d.ranges[i - 1]; i -= 1 }
+    d.ranges[low] = r
+    d.count += 1
+    true
+}
+
+// Connections are found by their ends, and kept in the order in which they were last used.
+
+priv fn Streams.home(s: Streams, key: [u8; 40]) -> u64 { s.hash.hash13(key) & (s.heads.len() - 1) }
+
+/// The connection with this key, which is a new one if there was none.
+priv fn Streams.find(mut s: Streams, key: [u8; 40], mut opened: bool) -> u64 {
+    let home = s.home(key)
+    let i = s.heads[home]
+    while i != NONE {
+        let n = i.to_u64()
+        if std.bytes.cmp(s.all[n].key, key) == .Equal {
+            if s.newest != i { s.unlink(n); s.link(n) }
+            return n
+        }
+        i = s.all[n].chain
+    }
+    opened = true
+    if s.free == NONE { s.evicted += 1; s.forget(s.oldest.to_u64()) }
+    let n = s.free.to_u64()
+    s.free = s.all[n].chain
+    s.all[n] = Connection { key, chain: s.heads[home] }
+    s.heads[home] = n.to_u32()
+    s.link(n)
+    n
+}
+
+/// Adds a connection as the one that was used last.
+priv fn Streams.link(mut s: Streams, n: u64) {
+    s.all[n].older = s.newest
+    s.all[n].newer = NONE
+    let i = n.to_u32()
+    if s.newest != NONE { s.all[s.newest.to_u64()].newer = i } else { s.oldest = i }
+    s.newest = i
+}
+
+priv fn Streams.unlink(mut s: Streams, n: u64) {
+    let older = s.all[n].older
+    let newer = s.all[n].newer
+    if older != NONE { s.all[older.to_u64()].newer = newer } else { s.oldest = newer }
+    if newer != NONE { s.all[newer.to_u64()].older = older } else { s.newest = older }
+}
+
+/// Makes the place of a connection free.
+priv fn Streams.forget(mut s: Streams, n: u64) {
+    s.restart(n)
+    s.unlink(n)
+    let home = s.home(s.all[n].key)
+    let next = s.all[n].chain
+    if s.heads[home] == n.to_u32() { s.heads[home] = next } else {
+        let i = s.heads[home].to_u64()
+        while s.all[i].chain != n.to_u32() { i = s.all[i].chain.to_u64() }
+        s.all[i].chain = next
+    }
+    s.all[n].chain = s.free
+    s.free = n.to_u32()
+}
+
+/// Forgets everything about a connection but its ends.
+priv fn Streams.restart(mut s: Streams, n: u64) {
+    for side in 0..2 {
+        let b = s.all[n].sides[side].buffer
+        if b != NONE { s.owners[b.to_u64()] = NONE }
+        s.all[n].sides[side] = Side {}
+    }
+    s.all[n].reset = false
+    s.all[n].doubted = false
+}

@@ -19,6 +19,35 @@ tube.stop()                                            // why there are no more 
 - **Exact about what is wrong.** A fault says where, and whether bytes are missing or a value can't be.
   A frame that the capture cut (`Cut`) isn't a broken one (`Bad`).
 
+## Fragments and streams
+
+```blood
+let fragments = centrifuge.Fragments.new(.{})
+let streams = centrifuge.Streams.new(.{}, key)         // 16 secret random bytes
+
+match fragments.add(frame, tube, time) {
+    .Packet => {}                                      // spin `fragments.packet()` as `.Raw`
+    _ => {}
+}
+if streams.add(frame, tube) is .Turn(t) {
+    let bytes = streams.ready(t.flow, t.side)          // in order, each byte once
+    streams.consume(t.flow, t.side, bytes.len())
+}
+```
+
+`examples/follow` is a whole program that does this.
+
+- **Memory is fixed.** It is all taken at the start. By default that is 4 MiB for 64 packets in
+  fragments, and 32 MiB for the unread bytes of 4,096 connections. When it is full, the oldest goes,
+  and `evictions` counts it. A connection that was forgotten this way starts again in the middle.
+- **Nothing is guessed.** Bytes that the receiver has and the capture doesn't are a `hole`, with its
+  size. The stream waits there until you `skip` it. At the end of a capture, call `settle`.
+- **Contradictions are reported.** Sending different bytes for the same place is a way to hide from an
+  observer. A packet whose fragments do so is refused. In a stream the first bytes stay, and the
+  `Turn` says `conflict`. Receivers differ in which bytes they keep, so don't trust either version.
+- **Forged packets do little.** Segments with a wrong checksum are refused. A reset has to be in the
+  window, and a new start inside a running connection needs the answer of the other end.
+
 ## What it reads
 
 | | |
@@ -28,11 +57,11 @@ tube.stop()                                            // why there are no more 
 | Network | IPv4 with options, IPv6 with hop-by-hop, destination, routing, fragment and authentication headers, jumbo payloads |
 | Transport | TCP with options, UDP, ICMP and ICMPv6 (the common header, and the packets they quote) |
 | Application | DNS, mDNS and LLMNR: 27 record types, EDNS, DNSSEC, SVCB and HTTPS |
+| Put together | IPv4 and IPv6 fragments, TCP streams |
 | Checksums | IP, TCP, UDP, ICMP, also those a network card was still to finish |
 
-Not yet: putting fragments and TCP streams back together, MPLS, IGMP, SCTP, QUIC, GRE, VXLAN, Geneve,
-TLS, HTTP, DHCP, NTP, and the bodies of most ICMP messages. DNS over TCP is only read if a segment
-starts with a message and holds all of it.
+Not yet: MPLS, IGMP, SCTP, QUIC, GRE, VXLAN, Geneve, TLS, HTTP, DHCP, NTP, and the bodies of most ICMP
+messages. `spin` only reads DNS over TCP if a segment starts with a message and holds all of it.
 
 ## How it was checked
 
@@ -40,13 +69,16 @@ starts with a message and holds all of it.
 |---|---|
 | Against Wireshark | `spec/compare.py` compares 120 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,453 frames are the same in every field. In 879 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 44 the two differ on purpose, and the script gives the reason. |
 | Damaged input | 1.2 million damaged frames and as many damaged capture files: no trap, and no layer outside of the one around it. |
-| The tests themselves | `spec/mistakes.py` plants 24 mistakes, one at a time. All are caught. |
-| Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 17 to 18 ns a frame, and about 45 ns with all checksums. The Rust crate etherparse 0.21.2 takes 19 ns for its layers. |
+| Real connections | `spec/real_traffic.py` lets 48 streams and 40 large datagrams of the Linux kernel cross a link that loses 3% of packets, repeats 2% and reorders them. In 6 runs of 8 to 10 MB, every byte was the one that the receiving program got. With about 75 frames taken out of each capture, exactly the missing bytes were reported as holes. |
+| Made-up connections | 1,000 seeds of a simulated network for streams and for fragments each, with loss, repeats, other segment boundaries, and sequence numbers that pass zero. |
+| The tests themselves | `spec/mistakes.py` plants 50 mistakes, one at a time. All are caught. |
+| Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 17 to 18 ns a frame, about 47 ns with all checksums, and about 70 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 19 ns for its layers. |
 
 tshark can't read 14 of the files at all, so those weren't compared.
 
 ## Use from the command line
 
 `examples/spin` prints every field of a capture file, under the names that Wireshark has for them.
+`examples/follow` prints what its TCP connections and fragmented packets carried.
 
 MIT or Apache-2.0.

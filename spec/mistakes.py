@@ -41,6 +41,53 @@ MISTAKES = [
     ("capture frame past the file", "capture.blood", "if size > left - header {", "if size > 99_999 {"),
     ("pcapng interface unchecked", "capture.blood", "if n >= c.interfaces.len() {",
      "if n > c.interfaces.len() {"),
+    ("fragments: conflicts pass", "fragments.blood", "if !here.eq(sent) { return .Some(.Conflict) }",
+     ""),
+    ("fragments: refused ones start again", "fragments.blood",
+     "f.making[n].refused = problem", "f.making[n].used = false"),
+    ("fragments: ipv6 may overlap", "fragments.blood", "if p.six && seen != 0", "if seen > 99_999"),
+    ("fragments: no end needed", "fragments.blood", "if !m.ended || ", "if "),
+    ("fragments: data after the end", "fragments.blood",
+     "if m.ended && to > m.reach { return .Some(.Conflict) }", ""),
+    ("fragments: an end before the data", "fragments.blood",
+     "if !p.more && m.reach > to { return .Some(.Conflict) }", ""),
+    ("fragments: header not counted", "fragments.blood", "if length > PACKET_MAX {",
+     "if m.reach > PACKET_MAX {"),
+    ("fragments: cut ones pass", "fragments.blood", "if l.end - l.at != length {",
+     "if l.end - l.at > length {"),
+    ("fragments: never too old", "fragments.blood",
+     "if now <= since || now - since <= f.life { return i }", "return i"),
+    ("fragments: old marks stay", "fragments.blood",
+     "for w in best * WORDS..(best + 1) * WORDS { f.marks[w] = 0 }", ""),
+    ("streams: the last bytes win", "streams.blood", "if r.from > at { s.write(d, b, from, at, r.from) }",
+     "s.write(d, b, from, at, std.num.min(end, r.to))"),
+    ("streams: no conflict with later bytes", "streams.blood",
+     "if s.differs(d, b, from, r.from, r.to) { turn.conflict = true }", ""),
+    ("streams: no conflict with old bytes", "streams.blood",
+     "if !alive && d.buffer != NONE {", "if false {"),
+    ("streams: a hole at once", "streams.blood", "PATIENCE: u64 = 3", "PATIENCE: u64 = 0"),
+    ("streams: a hole never", "streams.blood", "PATIENCE: u64 = 3", "PATIENCE: u64 = 9_999"),
+    ("streams: a hole up to the acknowledgement", "streams.blood",
+     "if d.count > 0 { std.num.min(d.ranges[0].from, end) } else { end }", "end"),
+    ("streams: the end counts as data", "streams.blood",
+     "if d.fin != 0 { std.num.min(d.acked, d.fin) } else { d.acked }", "d.acked"),
+    ("streams: settling forgets what is held", "streams.blood",
+     "if d.count > 0 { end = std.num.max(end, d.ranges[d.count - 1].from) }", ""),
+    ("streams: any reset", "streams.blood", "|| (at >= d.next && at <= d.next + s.window)",
+     "|| at > 0"),
+    ("streams: any new start", "streams.blood", "    closed\n}", "    true\n}"),
+    ("streams: no new start", "streams.blood", "return c.doubted && g.acknowledged == c.doubt",
+     "return false"),
+    ("streams: room is never made", "streams.blood", "if end - d.base <= size { return }",
+     "if end > 0 { return }"),
+    ("streams: buffers aren't given back", "streams.blood",
+     "s.owners[d.buffer.to_u64()] = NONE\n    s.all[flow]", "s.all[flow]"),
+    ("streams: ranges aren't joined", "streams.blood",
+     "while high < d.count && d.ranges[high].from <= r.to {", "while false {"),
+    ("streams: wrong checksums pass", "streams.blood",
+     "if tube.check(frame, i) is .Bad { return .BadSum }", ""),
+    ("streams: both ends are one", "streams.blood", ".Some((key, if second { 1 } else { 0 }))",
+     ".Some((key, 0))"),
 ]
 
 
@@ -71,6 +118,10 @@ def main():
     only = sys.argv[1] if len(sys.argv) > 1 else ""
     chosen = [m for m in MISTAKES if only in m[0]]
     wrong = 0
+    # A test that always fails would seem to catch everything.
+    same = "namespace centrifuge\n"
+    if attempt(("none", "link.blood", same, same))[1] != "MISSED":
+        sys.exit("the tests fail without any mistake")
     with concurrent.futures.ThreadPoolExecutor(CORES) as pool:
         for name, result in pool.map(attempt, chosen):
             wrong += result != "caught"

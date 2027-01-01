@@ -1,0 +1,127 @@
+/// Prints what the TCP connections in capture files carried, in order, and the packets that came in
+/// fragments. Every line has fields with a space between:
+///
+///     open CONNECTION SIDE SOURCE-PORT TARGET-PORT
+///     data CONNECTION SIDE POSITION BYTES
+///     hole CONNECTION SIDE POSITION SIZE
+///     packet BYTES
+///     note CONNECTION conflict|dropped|reset
+namespace centrifuge_follow
+
+const FLUSH: u64 = 1_048_576
+
+struct State {
+    tube: centrifuge.Tube
+    fragments: centrifuge.Fragments
+    streams: centrifuge.Streams
+    /// The number of connections, and which one each place has now.
+    count: u64 = 0
+    names: Vec<u64>
+    out: std.bytes.Bytes
+}
+
+const LIMITS: centrifuge.StreamLimits = .{ connections: 4_096, buffers: 64, window: 1_048_576 }
+
+pub fn main()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError }
+{
+    for path in std.os.args() {
+        let file = std.sys.Fs.read(path)?
+        // The key only has to be secret if somebody can send traffic while this runs.
+        let s = State {
+            tube: centrifuge.Tube.new(), fragments: centrifuge.Fragments.new(.{})
+            streams: centrifuge.Streams.new(LIMITS, [0; 16]), names: Vec.filled(4_096, 0)
+            out: std.bytes.Bytes.new()
+        }
+        s.out.push_str("file $path\n")
+        s.follow(file)?
+        // No more will come, so what is missing now stays missing.
+        for flow in 0..s.names.len() {
+            if s.names[flow] == 0 { continue }
+            s.streams.settle(flow)
+            s.show(flow)
+        }
+        std.sys.Stdio.write_out(s.out)?
+    }
+}
+
+fn State.follow(
+    mut s: State, file: [u8]
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let c = centrifuge.Capture.open(file) catch {
+        centrifuge.Fault { .. } => { std.sys.Stdio.eprintln("not a capture file"); return }
+    }
+    while true {
+        let next = c.next(file) catch {
+            centrifuge.Fault { at, .. } => {
+                std.sys.Stdio.eprintln("the file is broken at $at")
+                return
+            }
+        }
+        let .Some(f) = next else { return }
+        let b = file[f.at..f.end]
+        centrifuge.spin(b, f.wire, centrifuge.Link.of(f.link), mut s.tube)
+        match s.fragments.add(b, s.tube, f.time) {
+            .Unbroken => s.feed(b)
+            .Packet => {
+                let whole = s.fragments.packet().to_vec()
+                s.out.push_str("packet ")
+                hex(mut s.out, whole)
+                s.out.push_byte('\n')
+                centrifuge.spin(whole, whole.len(), .Raw, mut s.tube)
+                s.feed(whole)
+            }
+            .Waiting => {}
+            .Refused(why) => s.out.push_str("refused $why\n")
+        }
+        if s.out.len() > FLUSH { std.sys.Stdio.write_out(s.out)?; s.out.clear() }
+    }
+}
+
+fn State.feed(mut s: State, b: [u8]) {
+    let .Turn(t) = s.streams.add(b, s.tube) else { return }
+    if t.opened {
+        s.count += 1
+        s.names[t.flow] = s.count
+        if s.tube.find(.Tcp) is .Some(l) {
+            s.out.push_str("open ${s.count} ${t.side} ${std.bytes.load_u16_be(b, l.at)} ")
+            s.out.push_str("${std.bytes.load_u16_be(b, l.at + 2)}\n")
+        }
+    }
+    let name = s.names[t.flow]
+    if t.conflict { s.out.push_str("note $name conflict\n") }
+    if t.dropped { s.out.push_str("note $name dropped\n") }
+    if t.reset { s.out.push_str("note $name reset\n") }
+    s.show(t.flow)
+}
+
+fn State.show(mut s: State, flow: u64) {
+    let name = s.names[flow]
+    for side in 0..2 {
+        s.read(name, flow, side)
+        // There can be another hole after the first, but not more than there are packets held.
+        while s.streams.hole(flow, side) is .Some(size) {
+            s.out.push_str("hole $name $side ${s.streams.position(flow, side)} $size\n")
+            s.streams.skip(flow, side)
+            s.read(name, flow, side)
+        }
+    }
+}
+
+fn State.read(mut s: State, name: u64, flow: u64, side: u64) {
+    let n = s.streams.ready(flow, side).len()
+    if n == 0 { return }
+    s.out.push_str("data $name $side ${s.streams.position(flow, side)} ")
+    hex(mut s.out, s.streams.ready(flow, side))
+    s.out.push_byte('\n')
+    s.streams.consume(flow, side, n)
+}
+
+fn hex(mut out: std.bytes.Bytes, b: [u8]) {
+    let digits = "0123456789abcdef"
+    for x in b {
+        out.push_byte(digits.byte((x >> 4).to_u64()))
+        out.push_byte(digits.byte((x & 15).to_u64()))
+    }
+}
