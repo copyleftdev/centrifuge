@@ -1,0 +1,168 @@
+/// The examples of RFC 7541, C.3 to C.6, written by spec/hpack_tables.py.
+namespace centrifuge.hpack_examples_tests
+
+/// A block, its fields in lines, and the size of the table behind it.
+pub struct Example { pub group: u64, pub block: str, pub fields: str, pub size: u64 }
+
+pub fn all() -> Vec<Example> {
+    [
+        Example {
+            group: 3, size: 57
+            block: std.text.join([
+                "828684410f7777772e6578616d706c652e636f6d"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: http\n"
+                ":path: /\n"
+                ":authority: www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 3, size: 110
+            block: std.text.join([
+                "828684be58086e6f2d6361636865"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: http\n"
+                ":path: /\n"
+                ":authority: www.example.com\n"
+                "cache-control: no-cache\n"
+            ], "")
+        }
+        Example {
+            group: 3, size: 164
+            block: std.text.join([
+                "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: https\n"
+                ":path: /index.html\n"
+                ":authority: www.example.com\n"
+                "custom-key: custom-value\n"
+            ], "")
+        }
+        Example {
+            group: 4, size: 57
+            block: std.text.join([
+                "828684418cf1e3c2e5f23a6ba0ab90f4ff"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: http\n"
+                ":path: /\n"
+                ":authority: www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 4, size: 110
+            block: std.text.join([
+                "828684be5886a8eb10649cbf"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: http\n"
+                ":path: /\n"
+                ":authority: www.example.com\n"
+                "cache-control: no-cache\n"
+            ], "")
+        }
+        Example {
+            group: 4, size: 164
+            block: std.text.join([
+                "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"
+            ], "")
+            fields: std.text.join([
+                ":method: GET\n"
+                ":scheme: https\n"
+                ":path: /index.html\n"
+                ":authority: www.example.com\n"
+                "custom-key: custom-value\n"
+            ], "")
+        }
+        Example {
+            group: 5, size: 222
+            block: std.text.join([
+                "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a3133"
+                "3a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"
+            ], "")
+            fields: std.text.join([
+                ":status: 302\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:21 GMT\n"
+                "location: https://www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 5, size: 222
+            block: std.text.join([
+                "4803333037c1c0bf"
+            ], "")
+            fields: std.text.join([
+                ":status: 307\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:21 GMT\n"
+                "location: https://www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 5, size: 215
+            block: std.text.join([
+                "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a"
+                "69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d"
+                "61782d6167653d333630303b2076657273696f6e3d31"
+            ], "")
+            fields: std.text.join([
+                ":status: 200\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:22 GMT\n"
+                "location: https://www.example.com\n"
+                "content-encoding: gzip\n"
+                "set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n"
+            ], "")
+        }
+        Example {
+            group: 6, size: 222
+            block: std.text.join([
+                "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d"
+                "29ad171863c78f0b97c8e9ae82ae43d3"
+            ], "")
+            fields: std.text.join([
+                ":status: 302\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:21 GMT\n"
+                "location: https://www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 6, size: 222
+            block: std.text.join([
+                "4883640effc1c0bf"
+            ], "")
+            fields: std.text.join([
+                ":status: 307\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:21 GMT\n"
+                "location: https://www.example.com\n"
+            ], "")
+        }
+        Example {
+            group: 6, size: 215
+            block: std.text.join([
+                "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821d"
+                "d7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b106"
+                "3d5007"
+            ], "")
+            fields: std.text.join([
+                ":status: 200\n"
+                "cache-control: private\n"
+                "date: Mon, 21 Oct 2013 20:13:22 GMT\n"
+                "location: https://www.example.com\n"
+                "content-encoding: gzip\n"
+                "set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n"
+            ], "")
+        }
+    ]
+}

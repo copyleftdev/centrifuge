@@ -1,0 +1,376 @@
+/// HTTP/2 (RFC 9113): frames, and the fields of its messages. Give it the bytes of both directions
+/// of a connection, as `Streams.ready` has them, in the order in which they arrive.
+namespace centrifuge
+
+const HTTP2_HEADER: u64 = 9
+const HTTP2_PREFACE: [u8; 24] = [
+    80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10
+]
+/// How long a frame may be, unless the other side allows more.
+const HTTP2_FRAME: u64 = 16_384
+
+@derive(Copy)
+pub struct Http2Frame {
+    pub length: u64
+    pub kind: u8
+    pub flags: u8
+    /// 0 is for what is about the whole connection.
+    pub stream: u32
+}
+
+const FLAG_END: u8 = 0x1
+const FLAG_ACK: u8 = 0x1
+const FLAG_HEADERS_END: u8 = 0x4
+const FLAG_PADDED: u8 = 0x8
+const FLAG_PRIORITY: u8 = 0x20
+
+/// The 9 bytes that start a frame.
+pub fn Http2Frame.of(b: [u8]) -> Http2Frame fails { Fault } {
+    expect_bytes(b, HTTP2_HEADER)?
+    Http2Frame {
+        length: std.bytes.load_u24_be(b, 0).to_u64(), kind: b[3], flags: b[4]
+        stream: std.bytes.load_u32_be(b, 5) & 0x7fff_ffff
+    }
+}
+
+priv fn Http2Frame.has(f: Http2Frame, flag: u8) -> bool { f.flags & flag != 0 }
+
+/// What is known about one direction.
+priv struct Http2Side {
+    started: bool = false
+    /// The most that this side allows the other.
+    frame: u64 = HTTP2_FRAME
+    table: u64 = HPACK_TABLE
+    /// The rest of a frame with data.
+    inside: bool = false
+    data: u64 = 0
+    padding: u64 = 0
+    stream: u32 = 0
+    end: bool = false
+    /// The first frame of fields that go on in others, and what they have so far.
+    open: Option<Http2Frame> = .None
+    promised: u32 = 0
+    block: Vec<u8>
+    filled: u64 = 0
+    hpack: Hpack
+}
+
+/// Reads a connection. All memory is taken once.
+pub struct Http2 { priv limit: u64, priv sides: Vec<Http2Side> }
+
+/// Every block of fields can have `limit` bytes, packed and unpacked. So can the tables, and any
+/// frame but data. It takes about 12 times this much memory.
+pub fn Http2.new(limit: u64 = 65_536) -> Http2 requires limit >= 16_384 && limit <= 16_777_216 {
+    Http2 { limit, sides: [Http2Side.new(limit), Http2Side.new(limit)] }
+}
+
+priv fn Http2Side.new(limit: u64) -> Http2Side {
+    Http2Side { block: Vec.filled(limit, 0), hpack: Hpack.new(limit) }
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Http2Step {
+    /// How many bytes to take away before the next call.
+    pub used: u64
+    pub part: Http2Part
+}
+
+/// Places are in the bytes that were given.
+@derive(Copy, Eq, std.Show)
+pub enum Http2Part {
+    /// The first bytes of a client.
+    Preface
+    /// The fields of a request, of an answer, or those after a body. `Http2.fields` has them until
+    /// the next call for this side. `end` says that nothing follows in this stream. If it is
+    /// `malformed`, the RFC wants it refused, as it can't be HTTP/1, or is another message there.
+    Head { stream: u32, end: bool, malformed: bool }
+    /// The server is going to answer a request that it makes up itself. Its fields are there too.
+    Push { stream: u32, promised: u32, malformed: bool }
+    /// Fields that go on in the next frame.
+    Piece
+    /// A piece of a body.
+    Body { stream: u32, from: u64, to: u64, end: bool }
+    /// The stream is over, and this is why.
+    Reset { stream: u32, code: u32 }
+    /// Read them with `Http2Settings.of`.
+    Settings { from: u64, to: u64 }
+    SettingsSeen
+    Ping { answer: bool }
+    /// No streams after `last` are going to be answered. There can be a text about it.
+    Goaway { last: u32, code: u32, from: u64, to: u64 }
+    /// The other side may send this much more.
+    Window { stream: u32, more: u32 }
+    /// Priorities, and frames of extensions.
+    Other { stream: u32, kind: u8, from: u64, to: u64 }
+}
+
+/// The fields that came last from this side.
+pub fn Http2.fields(h: Http2, side: u64) -> HpackFields requires side < 2 {
+    h.sides[side].hpack.fields()
+}
+
+pub fn Http2.field(h: Http2, side: u64, name: str) -> Option<[u8]> requires side < 2 {
+    h.sides[side].hpack.field(name)
+}
+
+/// Goes on with the bytes of one side that weren't used yet, or has nothing if it needs more. After
+/// a fault, this side can't be read any more.
+pub fn Http2.next(
+    mut h: Http2, side: u64, b: [u8]
+) -> Option<Http2Step> fails { Fault } requires side < 2 {
+    if h.sides[side].inside { return h.data(side, b, 0) }
+    if b.len() == 0 { return .None }
+    if !h.sides[side].started && b[0] == 'P' {
+        let n = std.num.min(b.len(), HTTP2_PREFACE.len())
+        if !b[..n].eq(HTTP2_PREFACE[..n]) { fail Fault { why: .Value, at: 0 } }
+        if n < HTTP2_PREFACE.len() { return .None }
+        return .Some(Http2Step { used: n, part: .Preface })
+    }
+    if b.len() < HTTP2_HEADER { return .None }
+    let f = Http2Frame.of(b)?
+    if f.length > h.sides[1 - side].frame { fail Fault { why: .Value, at: 0 } }
+    if !h.sides[side].started {
+        // Each side starts with its settings.
+        if f.kind != 4 || f.has(FLAG_ACK) { fail Fault { why: .Value, at: 3 } }
+        h.sides[side].started = true
+    }
+    // Nothing may come between fields that go on.
+    let goes_on = h.sides[side].open is .Some(o) && o.stream == f.stream && f.kind == 9
+    if (h.sides[side].open is .Some(_) || f.kind == 9) && !goes_on {
+        fail Fault { why: .Value, at: 3 }
+    }
+    if f.kind == 0 { return h.start_data(side, f, b)? }
+    if f.length > h.limit { fail Fault { why: .Large, at: 0 } }
+    let end = HTTP2_HEADER + f.length
+    if b.len() < end { return .None }
+    let part = match f.kind {
+        1 | 5 => h.head(side, f, b[..end])?
+        9 => h.more(side, f, b[HTTP2_HEADER..end])?
+        _ => h.control(side, f, b[..end])?
+    }
+    .Some(Http2Step { used: end, part })
+}
+
+/// The length of the padding, which is before the data.
+priv fn padding(f: Http2Frame, b: [u8]) -> u64 fails { Fault } {
+    if !f.has(FLAG_PADDED) { return 0 }
+    if f.length == 0 { fail Fault { why: .Short, at: HTTP2_HEADER } }
+    let n = b[HTTP2_HEADER].to_u64()
+    if n >= f.length { fail Fault { why: .Value, at: HTTP2_HEADER } }
+    n
+}
+
+priv fn Http2.start_data(
+    mut h: Http2, side: u64, f: Http2Frame, b: [u8]
+) -> Option<Http2Step> fails { Fault } {
+    if f.stream == 0 { fail Fault { why: .Value, at: 5 } }
+    let padded = f.has(FLAG_PADDED)
+    if padded && f.length > 0 && b.len() == HTTP2_HEADER { return .None }
+    let n = padding(f, b)?
+    let before: u64 = if padded { 1 } else { 0 }
+    h.sides[side].data = f.length - n - before
+    h.sides[side].padding = n
+    h.sides[side].stream = f.stream
+    h.sides[side].end = f.has(FLAG_END)
+    h.data(side, b, HTTP2_HEADER + before)
+}
+
+/// Gives what is here of the data, and keeps padding back until all of it is here.
+priv fn Http2.data(mut h: Http2, side: u64, b: [u8], from: u64) -> Option<Http2Step> {
+    let s = h.sides[side].data
+    let n = std.num.min(s, b.len() - from)
+    let rest = s - n
+    let padding = h.sides[side].padding
+    let whole = rest == 0 && b.len() - from - n >= padding
+    if n == 0 && !whole { return .None }
+    let to = from + n
+    h.sides[side].data = rest
+    h.sides[side].inside = !whole
+    let end = whole && h.sides[side].end
+    .Some(Http2Step {
+        used: if whole { to + padding } else { to }
+        part: .Body { stream: h.sides[side].stream, from, to, end }
+    })
+}
+
+/// Fields that start here.
+priv fn Http2.head(
+    mut h: Http2, side: u64, f: Http2Frame, b: [u8]
+) -> Http2Part fails { Fault } {
+    if f.stream == 0 { fail Fault { why: .Value, at: 5 } }
+    let pad = padding(f, b)?
+    let from = HTTP2_HEADER + if f.has(FLAG_PADDED) { 1 } else { 0 }
+    let promised: u32 = 0
+    if f.kind == 5 {
+        expect_bytes(b, from + 4)?
+        promised = std.bytes.load_u32_be(b, from) & 0x7fff_ffff
+        from += 4
+    } else if f.has(FLAG_PRIORITY) { from += 5 }
+    if b.len() < from + pad { fail Fault { why: .Value, at: HTTP2_HEADER } }
+    let block = b[from..b.len() - pad]
+    h.sides[side].promised = promised
+    if f.has(FLAG_HEADERS_END) { return h.fields_done(side, f, block)? }
+    h.sides[side].open = .Some(f)
+    h.sides[side].filled = 0
+    h.keep(side, block)?
+    .Piece
+}
+
+/// Fields that go on.
+priv fn Http2.more(
+    mut h: Http2, side: u64, f: Http2Frame, block: [u8]
+) -> Http2Part fails { Fault } {
+    h.keep(side, block)?
+    if !f.has(FLAG_HEADERS_END) { return .Piece }
+    let .Some(first) = h.sides[side].open else { fail Fault { why: .Value, at: 3 } }
+    h.sides[side].open = .None
+    let all = std.mem.take(mut h.sides[side].block)
+    let done = try h.fields_done(side, first, all[..h.sides[side].filled])
+    h.sides[side].block = all
+    done?
+}
+
+priv fn Http2.keep(mut h: Http2, side: u64, block: [u8]) fails { Fault } {
+    let at = h.sides[side].filled
+    let end = at + block.len()
+    if end > h.limit { fail Fault { why: .Large, at: 0 } }
+    let _ = std.slice.copy_bytes(mut h.sides[side].block[at..end], block)
+    h.sides[side].filled = end
+}
+
+priv fn Http2.fields_done(
+    mut h: Http2, side: u64, f: Http2Frame, block: [u8]
+) -> Http2Part fails { Fault } {
+    let allowed = h.sides[1 - side].table
+    // The place in a block that came in pieces would say nothing.
+    h.sides[side].hpack.read(block, allowed) catch {
+        Fault { why, .. } => fail Fault { why, at: HTTP2_HEADER }
+    }
+    let malformed = is_malformed(h.sides[side].hpack.fields())
+    if f.kind == 5 {
+        return .Push { stream: f.stream, promised: h.sides[side].promised, malformed }
+    }
+    .Head { stream: f.stream, end: f.has(FLAG_END), malformed }
+}
+
+/// All frames without fields or data.
+priv fn Http2.control(
+    mut h: Http2, side: u64, f: Http2Frame, b: [u8]
+) -> Http2Part fails { Fault } {
+    let from = HTTP2_HEADER
+    let to = b.len()
+    let size: Option<u64> = match f.kind { 3 | 8 => .Some(4), 6 => .Some(8), _ => .None }
+    if size is .Some(n) && n != f.length { fail Fault { why: .Value, at: 0 } }
+    // These are about the connection, and a reset is about a stream.
+    let whole = f.kind == 4 || f.kind == 6 || f.kind == 7
+    if (whole && f.stream != 0) || (f.kind == 3 && f.stream == 0) {
+        fail Fault { why: .Value, at: 5 }
+    }
+    match f.kind {
+        3 => .Reset { stream: f.stream, code: std.bytes.load_u32_be(b, from) }
+        4 if f.has(FLAG_ACK) => {
+            if f.length != 0 { fail Fault { why: .Value, at: 0 } }
+            .SettingsSeen
+        }
+        4 => { h.settings(side, b[from..])?; .Settings { from, to } }
+        6 => .Ping { answer: f.has(FLAG_ACK) }
+        7 => {
+            expect_bytes(b, from + 8)?
+            let last = std.bytes.load_u32_be(b, from) & 0x7fff_ffff
+            .Goaway { last, code: std.bytes.load_u32_be(b, from + 4), from: from + 8, to }
+        }
+        8 => .Window { stream: f.stream, more: std.bytes.load_u32_be(b, from) & 0x7fff_ffff }
+        kind => .Other { stream: f.stream, kind, from, to }
+    }
+}
+
+/// Remembers what this side allows. The other may go on with the old values for a while, so only
+/// the highest ones count.
+priv fn Http2.settings(mut h: Http2, side: u64, b: [u8]) fails { Fault } {
+    let all = Http2Settings.of(b)?
+    while all.next() is .Some(s) {
+        let value = s.value.to_u64()
+        let wrong = match s.id {
+            2 => value > 1
+            4 => value > 0x7fff_ffff
+            5 => value < HTTP2_FRAME || value > 0xff_ffff
+            _ => false
+        }
+        if wrong { fail Fault { why: .Value, at: HTTP2_HEADER + all.at - 6 } }
+        if s.id == 1 { h.sides[side].table = std.num.max(h.sides[side].table, value) }
+        if s.id == 5 { h.sides[side].frame = std.num.max(h.sides[side].frame, value) }
+    }
+}
+
+@derive(Copy)
+pub struct Http2Settings { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub struct Http2Setting {
+    /// 1 is the size of the table, 2 allows pushes, 3 is the number of streams, 4 the window, 5 the
+    /// length of a frame, and 6 that of all fields.
+    pub id: u16
+    pub value: u32
+}
+
+pub fn Http2Settings.of(b: [u8]) -> Http2Settings fails { Fault } {
+    if b.len() % 6 != 0 { fail Fault { why: .Value, at: 0 } }
+    Http2Settings { raw: b }
+}
+
+pub fn Http2Settings.next(mut s: Http2Settings) -> Option<Http2Setting> {
+    if s.at == s.raw.len() { return .None }
+    let at = s.at
+    s.at += 6
+    .Some(Http2Setting {
+        id: std.bytes.load_u16_be(s.raw, at), value: std.bytes.load_u32_be(s.raw, at + 2)
+    })
+}
+
+/// Whether the fields break the rules of RFC 9113, 8.2 and 8.3. Such a message can become two when
+/// a proxy writes it down as HTTP/1.
+priv fn is_malformed(all: HpackFields) -> bool {
+    let list = all
+    // One bit for each that starts with a colon.
+    let seen: u64 = 0
+    let plain = false
+    while list.next() is .Some(f) {
+        if !is_sound(f) { return true }
+        if f.name[0] != ':' { plain = true; continue }
+        let bit = special(f)
+        if plain || bit == 0 || seen & bit != 0 { return true }
+        if bit == 4 && f.value.len() == 0 { return true }
+        if bit == 1 && f.value.eq(b"CONNECT") { seen |= 64 }
+        seen |= bit
+    }
+    // Nothing for fields after a body, or an answer. A request has the first three. CONNECT only
+    // has an authority, unless it also has a protocol (RFC 8441).
+    let request = seen & 7 == 7 && seen & 32 == 0 && (seen & 64 == 0 || seen & 24 == 24)
+    let usual = seen & 16 == 0 || seen & 64 != 0
+    !(seen == 0 || seen == 32 || seen == 64 + 8 + 1 || (request && usual))
+}
+
+/// A bit for each name with a colon, or 0 if there is no such name.
+priv fn special(f: HpackField) -> u64 {
+    if f.is(":method") { return 1 }
+    if f.is(":scheme") { return 2 }
+    if f.is(":path") { return 4 }
+    if f.is(":authority") { return 8 }
+    if f.is(":protocol") { return 16 }
+    if f.is(":status") { 32 } else { 0 }
+}
+
+/// Whether a field could be written down in HTTP/1, and may be in HTTP/2.
+priv fn is_sound(f: HpackField) -> bool {
+    if f.name.len() == 0 { return false }
+    for i in 0..f.name.len() {
+        let c = f.name[i]
+        if c <= ' ' || c >= 127 || (c >= 'A' && c <= 'Z') || (c == ':' && i > 0) { return false }
+    }
+    for c in f.value { if c == 0 || c == '\r' || c == '\n' { return false } }
+    let n = f.value.len()
+    if n > 0 && (is_space(f.value[0]) || is_space(f.value[n - 1])) { return false }
+    if f.is("te") { return f.value.eq(b"trailers") }
+    !(f.is("connection") || f.is("proxy-connection") || f.is("keep-alive") || f.is("upgrade")
+        || f.is("transfer-encoding"))
+}

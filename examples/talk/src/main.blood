@@ -1,4 +1,4 @@
-/// Prints what TLS and HTTP/1 connections in capture files said, whatever their ports. Every line
+/// Prints what TLS and HTTP connections in capture files said, whatever their ports. Every line
 /// has fields with a tab between: a name, which is mostly the one that Wireshark has, then the
 /// source and target port of who said it, and the value.
 namespace centrifuge_talk
@@ -14,6 +14,10 @@ struct Talk {
     how: [centrifuge.Speech; 2] = [.TooFew; 2]
     http: centrifuge.Http
     tls: Vec<centrifuge.Tls>
+    /// Only there if it is spoken, as it takes more memory.
+    http2: Vec<centrifuge.Http2>
+    /// Length and CRC of the bodies so far, for each side and stream.
+    bodies: Map<u64, (u64, u32)>
     /// Length and CRC of the body so far.
     length: [u64; 2] = [0; 2]
     sum: [u32; 2] = [0; 2]
@@ -28,7 +32,10 @@ struct State {
 }
 
 fn Talk.new() -> Talk {
-    Talk { http: centrifuge.Http.new(), tls: [centrifuge.Tls.new(), centrifuge.Tls.new()] }
+    Talk {
+        http: centrifuge.Http.new(), tls: [centrifuge.Tls.new(), centrifuge.Tls.new()]
+        http2: [], bodies: Map.new()
+    }
 }
 
 pub fn main()
@@ -101,6 +108,9 @@ fn State.go_on(mut s: State, flow: u64, side: u64) -> bool {
         }
         .Other => { s.streams.consume(flow, side, b.len()); false }
         .Tls => s.tls(flow, side, b) catch {
+            centrifuge.Fault { why, at } => s.give_up(flow, side, "$why $at")
+        }
+        .Http2 => s.http2(flow, side, b) catch {
             centrifuge.Fault { why, at } => s.give_up(flow, side, "$why $at")
         }
         .Http => s.http(flow, side, b) catch {

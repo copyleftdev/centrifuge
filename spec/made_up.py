@@ -135,4 +135,5 @@ def main():
         (folder / f"{name}.pcap").write_bytes(out)
 
 
-main()
+if __name__ == "__main__":
+    main()

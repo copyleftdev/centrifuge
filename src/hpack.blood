@@ -1,0 +1,277 @@
+/// HPACK (RFC 7541), which makes the fields of HTTP/2 small. A field can point to an earlier one,
+/// so every block has to be read, in order, from the start of a connection.
+namespace centrifuge
+
+/// Where a field is in a buffer: its name, and its value right behind.
+@derive(Copy)
+priv struct HpackEntry { at: u64 = 0, name: u64 = 0, value: u64 = 0, secret: bool = false }
+
+/// What the RFC adds to the size of every field.
+const HPACK_EXTRA: u64 = 32
+/// The size of the table until an encoder changes it.
+const HPACK_TABLE: u64 = 4_096
+
+/// Reads the blocks of one direction. All memory is taken once.
+pub struct Hpack {
+    priv limit: u64
+    /// How large the table may be now, and how large it is.
+    priv most: u64 = HPACK_TABLE
+    priv size: u64 = 0
+    /// The fields of the table, one behind the other, and then again from the front. This has room
+    /// for two whole tables, and a field is never cut. So every field that is still in the table
+    /// starts in the second half when that happens, and is gone before the new ones get there.
+    priv bytes: Vec<u8>
+    priv free: u64 = 0
+    /// A ring, with the newest field at `newest`.
+    priv entries: Vec<HpackEntry>
+    priv newest: u64 = 0
+    priv count: u64 = 0
+    /// The fields of the last block.
+    priv text: Vec<u8>
+    priv used: u64 = 0
+    priv fields: Vec<HpackEntry>
+}
+
+/// The table, and the fields of one block, can have `limit` bytes as the RFC counts them: 32 more
+/// for every field.
+pub fn Hpack.new(limit: u64 = 65_536) -> Hpack requires limit >= 4_096 && limit <= 16_777_216 {
+    Hpack {
+        limit, bytes: Vec.filled(2 * limit, 0), text: Vec.filled(limit, 0)
+        entries: Vec.filled(limit / HPACK_EXTRA, HpackEntry {})
+        fields: Vec.with_capacity(limit / HPACK_EXTRA)
+    }
+}
+
+/// The size of the table now, as the RFC counts it.
+pub fn Hpack.table_size(h: Hpack) -> u64 { h.size }
+
+@derive(Copy)
+pub struct HpackField {
+    /// Starts with a colon if it isn't a field but says what the message is for.
+    pub name: [u8]
+    pub value: [u8]
+    /// The sender wants it never to be in a table, as for passwords.
+    pub secret: bool
+}
+
+pub fn HpackField.is(f: HpackField, name: str) -> bool {
+    if f.name.len() != name.len() { return false }
+    for i in 0..name.len() { if f.name[i] != name.byte(i) { return false } }
+    true
+}
+
+/// The fields of the last block, in order.
+@derive(Copy)
+pub struct HpackFields { priv text: [u8], priv list: [HpackEntry], priv at: u64 = 0 }
+
+pub fn Hpack.fields(h: Hpack) -> HpackFields { HpackFields { text: h.text, list: h.fields } }
+
+pub fn HpackFields.next(mut f: HpackFields) -> Option<HpackField> {
+    if f.at == f.list.len() { return .None }
+    f.at += 1
+    .Some(field_of(f.text, f.list[f.at - 1]))
+}
+
+priv fn field_of(text: [u8], e: HpackEntry) -> HpackField {
+    let value = e.at + e.name
+    HpackField { name: text[e.at..value], value: text[value..value + e.value], secret: e.secret }
+}
+
+/// The first field of the last block with this name, which is always in small letters.
+pub fn Hpack.field(h: Hpack, name: str) -> Option<[u8]> {
+    for i in 0..h.fields.len() {
+        let f = field_of(h.text, h.fields[i])
+        if f.is(name) { return .Some(f.value) }
+    }
+    .None
+}
+
+/// Reads a whole block. The other side allowed a table of at most `allowed` bytes. After a fault,
+/// nothing that follows in this direction can be read.
+pub fn Hpack.read(mut h: Hpack, b: [u8], allowed: u64) fails { Fault } {
+    h.used = 0
+    h.fields.clear()
+    let at: u64 = 0
+    // Every step uses a byte.
+    for _ in 0..b.len() {
+        if at == b.len() { return }
+        at = h.one(b, at, allowed)?
+    }
+}
+
+/// Reads one field, or a new size for the table.
+priv fn Hpack.one(mut h: Hpack, b: [u8], at: u64, allowed: u64) -> u64 fails { Fault } {
+    let first = b[at]
+    if first >= 128 {
+        let (index, next) = number(b, at, 7)?
+        let e = h.fetch(index, at, false)?
+        h.fields.push(e)
+        return next
+    }
+    if first >> 5 == 1 {
+        // Sizes only change before the first field.
+        if h.fields.len() > 0 { fail Fault { why: .Value, at } }
+        let (size, next) = number(b, at, 5)?
+        if size > allowed { fail Fault { why: .Value, at } }
+        if size > h.limit { fail Fault { why: .Large, at } }
+        h.most = size
+        h.shrink(size)
+        return next
+    }
+    let keep = first >= 64
+    let (index, start) = number(b, at, if keep { 6 } else { 4 })?
+    let e = HpackEntry { at: h.used }
+    let next = start
+    if index > 0 { e = h.fetch(index, at, true)? } else {
+        next = h.string(b, start)?
+        e.name = h.used - e.at
+    }
+    next = h.string(b, next)?
+    e.value = h.used - e.at - e.name
+    e.secret = first >> 4 == 1
+    h.room(at)?
+    h.fields.push(e)
+    if keep { h.insert(e) }
+    next
+}
+
+/// Fails if the fields are larger than the limit, with one more of them.
+priv fn Hpack.room(h: Hpack, at: u64) fails { Fault } {
+    if h.used + HPACK_EXTRA * (h.fields.len() + 1) > h.limit { fail Fault { why: .Large, at } }
+}
+
+/// A number that starts in the last `bits` bits of a byte, and the place behind it.
+priv fn number(b: [u8], at: u64, bits: u8) -> (u64, u64) fails { Fault } {
+    let most = (1u64 << bits.to_u64()) - 1
+    let n = b[at].to_u64() & most
+    if n < most { return (n, at + 1) }
+    // 4 more bytes are enough for all sizes that can be right, and can't overflow.
+    for i in 0u64..4 {
+        expect_bytes(b, at + i + 2)?
+        let x = b[at + i + 1].to_u64()
+        n += (x & 127) << (7 * i)
+        if x < 128 { return (n, at + i + 2) }
+    }
+    fail Fault { why: .Value, at }
+}
+
+/// Copies a field of a table to the text, or only its name.
+priv fn Hpack.fetch(
+    mut h: Hpack, index: u64, at: u64, only_name: bool
+) -> HpackEntry fails { Fault } {
+    let fixed = STATIC_ENDS.len() / 2
+    if index == 0 || index > fixed + h.count { fail Fault { why: .Value, at } }
+    let e = if index <= fixed {
+        let (from, middle) = (STATIC_ENDS[2 * index - 2], STATIC_ENDS[2 * index - 1])
+        let end = STATIC_ENDS[2 * index].to_u64()
+        HpackEntry {
+            at: from.to_u64(), name: (middle - from).to_u64(), value: end - middle.to_u64()
+        }
+    } else {
+        let n = h.entries.len()
+        h.entries[(h.newest + n - (index - fixed - 1)) % n]
+    }
+    if only_name { e.value = 0 }
+    let size = e.name + e.value
+    let to = h.used
+    if to + size > h.limit { fail Fault { why: .Large, at } }
+    let from = if index <= fixed { STATIC_TEXT[e.at..e.at + size] } else {
+        h.bytes[e.at..e.at + size]
+    }
+    let _ = std.slice.copy_bytes(mut h.text[to..to + size], from)
+    h.used = to + size
+    h.room(at)?
+    HpackEntry { at: to, name: e.name, value: e.value }
+}
+
+/// Adds a string to the text, and gives the place behind it.
+priv fn Hpack.string(mut h: Hpack, b: [u8], at: u64) -> u64 fails { Fault } {
+    expect_bytes(b, at + 1)?
+    let (size, from) = number(b, at, 7)?
+    let end = from + size
+    expect_bytes(b, end)?
+    if b[at] >= 128 {
+        h.used = unpack(b[from..end], mut h.text, h.used) catch {
+            Fault { why, at: inside } => fail Fault { why, at: from + inside }
+        }
+        return end
+    }
+    if h.used + size > h.limit { fail Fault { why: .Large, at } }
+    let _ = std.slice.copy_bytes(mut h.text[h.used..h.used + size], b[from..end])
+    h.used += size
+    end
+}
+
+/// Undoes the Huffman code, and gives the end of what was written.
+priv fn unpack(b: [u8], mut out: [u8], start: u64) -> u64 fails { Fault } {
+    let to = start
+    // The next `have` bits, at the low end.
+    let (bits, have): (u64, u64) = (0, 0)
+    let at: u64 = 0
+    // The shortest code has 5 bits.
+    for _ in 0..=b.len() * 8 / 5 {
+        while have <= 48 && at < b.len() {
+            bits = (bits << 8 | b[at].to_u64()) & 0xff_ffff_ffff_ffff
+            have += 8
+            at += 1
+        }
+        // After the last code there are ones, which fill the last byte.
+        let next = if have >= 32 { bits >> (have - 32) } else {
+            bits << (32 - have) | ((1u64 << (32 - have)) - 1)
+        } & 0xffff_ffff
+        let (symbol, size) = huffman_code(next)
+        if size > have {
+            if have > 7 || next != 0xffff_ffff { fail Fault { why: .Value, at: b.len() } }
+            return to
+        }
+        // Symbol 256 is the end, and nobody may send it.
+        if symbol == 256 { fail Fault { why: .Value, at } }
+        if to == out.len() { fail Fault { why: .Large, at } }
+        out[to] = symbol.to_u8()
+        to += 1
+        have -= size
+    }
+    to
+}
+
+/// The symbol whose code is at the start of these 32 bits, and its length.
+@inline(always)
+priv fn huffman_code(next: u64) -> (u64, u64) {
+    let short = HUFFMAN_SHORT[next >> 24].to_u64()
+    if short != 0 { return (short >> 8, short & 255) }
+    for size in 10u64..30 {
+        if next < HUFFMAN_LIMITS[size] {
+            let place = (next >> (32 - size)).to_i64() + HUFFMAN_BASES[size]
+            return (HUFFMAN_SYMBOLS[place.to_u64()].to_u64(), size)
+        }
+    }
+    let last = (next >> 2).to_i64() + HUFFMAN_BASES[30]
+    if last == 256 { return (256, 30) }
+    (HUFFMAN_SYMBOLS[last.to_u64()].to_u64(), 30)
+}
+
+/// Takes the oldest fields away until the rest has at most this size.
+priv fn Hpack.shrink(mut h: Hpack, size: u64) {
+    let n = h.entries.len()
+    while h.size > size {
+        let e = h.entries[(h.newest + n + 1 - h.count) % n]
+        h.size -= e.name + e.value + HPACK_EXTRA
+        h.count -= 1
+    }
+}
+
+/// Adds a field of the text to the table. One that is larger than the table only empties it.
+priv fn Hpack.insert(mut h: Hpack, e: HpackEntry) {
+    let length = e.name + e.value
+    let size = length + HPACK_EXTRA
+    if size > h.most { h.shrink(0); return }
+    h.shrink(h.most - size)
+    let n = h.entries.len()
+    let to = if h.free + length > h.bytes.len() { 0 } else { h.free }
+    let _ = std.slice.copy_bytes(mut h.bytes[to..to + length], h.text[e.at..e.at + length])
+    h.free = to + length
+    h.newest = (h.newest + 1) % n
+    h.entries[h.newest] = HpackEntry { at: to, name: e.name, value: e.value }
+    h.count += 1
+    h.size += size
+}

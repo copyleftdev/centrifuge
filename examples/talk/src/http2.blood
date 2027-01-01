@@ -1,0 +1,76 @@
+/// What is said over HTTP/2. Lines without a name from Wireshark start with the number of a stream.
+namespace centrifuge_talk
+
+fn State.http2(
+    mut s: State, flow: u64, side: u64, b: [u8]
+) -> bool fails { centrifuge.Fault } {
+    if s.talks[flow].http2.is_empty() { s.talks[flow].http2.push(centrifuge.Http2.new()) }
+    let .Some(x) = s.talks[flow].http2[0].next(side, b)? else { return false }
+    let starts = match x.part { .Preface => false, .Body { from, .. } => from > 0, _ => true }
+    if starts {
+        let f = centrifuge.Http2Frame.of(b)?
+        s.say(flow, side, "http2.type", "${f.kind}")
+        s.say(flow, side, "http2.length", "${f.length}")
+        s.say(flow, side, "http2.flags", hex_number(f.flags.to_u64(), 2))
+        s.say(flow, side, "http2.streamid", "${f.stream}")
+    }
+    match x.part {
+        .Preface => s.say(flow, side, "preface", "")
+        .Head { stream, end, malformed } => {
+            s.say(flow, side, "h2-head", "$stream")
+            if malformed { s.say(flow, side, "malformed", "$stream") }
+            s.fields(flow, side, stream)
+            if end { s.body_done(flow, side, stream) }
+        }
+        .Push { stream, promised, malformed } => {
+            s.say(flow, side, "http2.push_promise.promised_stream_id", "$promised")
+            if malformed { s.say(flow, side, "malformed", "$stream") }
+            s.fields(flow, side, promised)
+        }
+        .Body { stream, from, to, end } => {
+            let key = stream.to_u64() * 2 + side
+            let (n, sum) = s.talks[flow].bodies.lookup(key) ?? (0, 0)
+            let now = (n + to - from, std.hash.crc32_from(sum, b[from..to]))
+            s.talks[flow].bodies.insert(key, now)
+            if end { s.body_done(flow, side, stream) }
+        }
+        .Reset { stream, code } => {
+            s.say(flow, side, "h2-reset", "$stream")
+            s.say(flow, side, "http2.rst_stream.error", "$code")
+        }
+        .Settings { from, to } => {
+            let all = centrifuge.Http2Settings.of(b[from..to])?
+            while all.next() is .Some(v) {
+                s.say(flow, side, "http2.settings.id", "${v.id}")
+                s.say(flow, side, "setting", "${v.id} ${v.value}")
+            }
+        }
+        .Goaway { last, code, .. } => {
+            s.say(flow, side, "http2.goaway.last_stream_id", "$last")
+            s.say(flow, side, "http2.goaway.error", "$code")
+        }
+        .Window { more, .. } => {
+            s.say(flow, side, "http2.window_update.window_size_increment", "$more")
+        }
+        .Piece | .SettingsSeen | .Ping { .. } | .Other { .. } => {}
+    }
+    s.streams.consume(flow, side, x.used)
+    true
+}
+
+fn State.fields(mut s: State, flow: u64, side: u64, stream: u32) {
+    // The fields are in the memory of the reader, so lines are made before they are said.
+    let lines: Vec<(str, str)> = []
+    let all = s.talks[flow].http2[0].fields(side)
+    while all.next() is .Some(f) { lines.push((text(f.name), text(f.value))) }
+    for (name, value) in lines {
+        s.say(flow, side, "http2.header.name", name)
+        s.say(flow, side, "http2.header.value", value)
+        if name.starts_with(":") { s.say(flow, side, "h2$name", "$stream $value") }
+    }
+}
+
+fn State.body_done(mut s: State, flow: u64, side: u64, stream: u32) {
+    let (n, sum) = s.talks[flow].bodies.remove(stream.to_u64() * 2 + side) ?? (0, 0)
+    s.say(flow, side, "h2-body", "$stream $n $sum")
+}

@@ -254,10 +254,17 @@ priv fn Http.last_fields(
 
 /// What the first bytes of a connection look like, whatever its port.
 @derive(Copy, Eq, std.Show)
-pub enum Speech { Tls, Http, Other, TooFew }
+pub enum Speech { Tls, Http, Http2, Other, TooFew }
 
 pub fn speech(b: [u8]) -> Speech {
     if b.len() == 0 { return .TooFew }
+    if b[0] == 0 {
+        // A server of HTTP/2 starts with its settings.
+        if b.len() < HTTP2_HEADER { return .TooFew }
+        let settings = b[3..HTTP2_HEADER].eq([4, 0, 0, 0, 0, 0]) && b[1] < 64
+        return if settings && std.bytes.load_u16_be(b, 1) % 6 == 0 { .Http2 } else { .Other }
+    }
+    if b.starts_with(b"PRI ") { return .Http2 }
     if b[0] == 21 {
         // An alert comes first if the server refuses the hello.
         if b.len() < 5 { return .TooFew }

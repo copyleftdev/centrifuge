@@ -1,0 +1,336 @@
+/// Tests of HTTP/2, by hand and with made-up connections.
+namespace centrifuge.http2_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+/// A part without places, and bodies put together.
+@derive(Eq, std.Show)
+enum Heard {
+    Part(centrifuge.Http2Part)
+    Head(u32, bool, bool, str)
+    Push(u32, u32, str)
+    Body(u32, bool, Vec<u8>)
+    Goaway(u32, u32, Vec<u8>)
+    Fault(bool)
+}
+
+fn frame(kind: u8, flags: u8, stream: u32, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 0, 0, kind, flags, 0, 0, 0, 0]
+    b[0] = (data.len() >> 16).to_u8()
+    b.put_u16_be(1, (data.len() & 0xffff).to_u16())
+    b.put_u32_be(5, stream)
+    b.push_bytes(data)
+    b
+}
+
+/// The settings that each side has to start with, and then these frames.
+fn after_start(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = frame(4, 0, 0, [])
+    for f in frames { b.push_bytes(f) }
+    b
+}
+
+@budget(max_heap_allocs: 0)
+fn one(
+    mut h: centrifuge.Http2, side: u64, b: [u8]
+) -> Option<centrifuge.Http2Step> fails { centrifuge.Fault } { h.next(side, b)? }
+
+fn said(h: centrifuge.Http2, side: u64) -> str {
+    let out = ""
+    let all = h.fields(side)
+    while all.next() is .Some(f) {
+        for c in f.name { out.push_scalar(c.to_u32()) }
+        out.push("=")
+        for c in f.value { out.push_scalar(c.to_u32()) }
+        out.push(";")
+    }
+    out
+}
+
+/// Gives the bytes in random pieces, or all at once without dice.
+fn listen(mut h: centrifuge.Http2, side: u64, b: [u8], dice: Option<Dice>) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let d = dice ?? Dice { state: 0 }
+    let size = if dice is .Some(_) { 1 + d.below(60) } else { b.len() }
+    let (at, to): (u64, u64) = (0, 0)
+    let body: Vec<u8> = []
+    for _ in 0..3 * b.len() + 9 {
+        let x = match try one(mut h, side, b[at..to]) {
+            .Err(f) => { out.push(.Fault(f.why is .Large)); return out }
+            .Ok(.Some(x)) => x
+            .Ok(.None) => {
+                if to == b.len() { return out }
+                to = std.num.min(b.len(), to + 1 + d.below(size))
+                continue
+            }
+        }
+        assert x.used > 0 && x.used <= to - at
+        match x.part {
+            .Head { stream, end, malformed } => {
+                out.push(.Head(stream, end, malformed, said(h, side)))
+            }
+            .Push { stream, promised, .. } => out.push(.Push(stream, promised, said(h, side)))
+            .Body { stream, from, to: until, end } => {
+                assert from <= until && until <= x.used
+                body.push_bytes(b[at + from..at + until])
+                // A frame is over when the next bytes start another, or at its end.
+                if end { out.push(.Body(stream, true, std.mem.take(mut body))) }
+            }
+            .Goaway { last, code, from, to: until } => {
+                out.push(.Goaway(last, code, b[at + from..at + until].to_vec()))
+            }
+            .Settings { from, to: until } => assert from == 9 && until == x.used
+            .Other { stream, kind, .. } => {
+                out.push(.Part(.Other { stream, kind, from: 0, to: 0 }))
+            }
+            p => out.push(.Part(p))
+        }
+        at += x.used
+    }
+    assert false
+    out
+}
+
+fn heard(b: [u8]) -> Vec<Heard> {
+    let h = centrifuge.Http2.new()
+    listen(mut h, 1, b, .None)
+}
+
+fn is_fault(f: Vec<u8>) -> bool {
+    let all = heard(after_start([f.clone()]))
+    all.len() > 0 && all[all.len() - 1] is .Fault(_)
+}
+
+test "HTTP/2: each side has to start with its settings" {
+    let h = centrifuge.Http2.new()
+    let b = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    assert h.next(0, b[..23])? is .None
+    b.push_bytes(frame(4, 0, 0, [0, 3, 0, 0, 0, 9]))
+    assert listen(mut h, 0, b, .None) == [.Part(.Preface)]
+    assert heard(b"PRI * HTTP/1") == [.Fault(false)]
+    assert heard(frame(6, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0])) == [.Fault(false)]
+    assert heard(frame(4, 1, 0, [])) == [.Fault(false)]
+}
+
+test "HTTP/2: what each frame says" {
+    let got = heard(after_start([
+        frame(4, 1, 0, []), frame(6, 1, 0, [1, 2, 3, 4, 5, 6, 7, 8]), frame(3, 0, 5, [0, 0, 0, 8])
+        frame(8, 0, 0, [0x80, 0, 1, 0]), frame(7, 0, 0, [0x80, 0, 0, 3, 0, 0, 0, 2, 104, 105])
+        frame(2, 0, 7, [1, 2]), frame(99, 255, 0x8000_0002, [1])
+    ]))
+    assert got == [
+        .Part(.SettingsSeen), .Part(.Ping { answer: true }), .Part(.Reset { stream: 5, code: 8 })
+        .Part(.Window { stream: 0, more: 256 }), .Goaway(3, 2, [104, 105])
+        .Part(.Other { stream: 7, kind: 2, from: 0, to: 0 })
+        .Part(.Other { stream: 2, kind: 99, from: 0, to: 0 })
+    ]
+}
+
+test "HTTP/2: settings are read, and wrong ones are faults" {
+    let all = centrifuge.Http2Settings.of([0, 1, 0, 0, 16, 0, 0, 9, 1, 2, 3, 4])?
+    assert all.next() is .Some(s) && s.id == 1 && s.value == 4_096
+    assert all.next() is .Some(s) && s.id == 9 && s.value == 0x0102_0304
+    assert all.next() is .None
+    let bad: Vec<Vec<u8>> = [
+        [0, 2, 0, 0, 0, 2], [0, 4, 128, 0, 0, 0], [0, 5, 0, 0, 63, 255], [0, 5, 1, 0, 0, 0], [0, 2]
+    ]
+    for x in bad { assert is_fault(frame(4, 0, 0, x)) }
+    let good: Vec<Vec<u8>> = [
+        [0, 2, 0, 0, 0, 1], [0, 4, 127, 255, 255, 255], [0, 5, 0, 0, 64, 0]
+        [0, 5, 0, 255, 255, 255]
+    ]
+    for x in good { assert !is_fault(frame(4, 0, 0, x)) }
+}
+
+test "HTTP/2: frames with a wrong length or stream are faults" {
+    let bad = [
+        frame(3, 0, 1, [0, 0, 0]), frame(8, 0, 1, [0, 0, 0, 1, 0]), frame(6, 0, 0, [1])
+        frame(7, 0, 0, [0, 0, 0, 0, 0, 0, 0]), frame(4, 1, 0, [0, 1, 0, 0, 0, 0])
+        frame(0, 0, 0, [1]), frame(1, 4, 0, [0x88]), frame(3, 0, 0, [0, 0, 0, 0])
+        frame(4, 0, 1, []), frame(6, 0, 1, [0, 0, 0, 0, 0, 0, 0, 0])
+        frame(7, 0, 1, [0, 0, 0, 0, 0, 0, 0, 0]), frame(5, 4, 1, [0, 0, 0])
+        frame(1, 0x24, 1, [0, 0, 0, 0]), frame(0, 8, 1, []), frame(0, 8, 1, [1])
+        frame(1, 12, 1, [1]), frame(5, 12, 1, [2, 0, 0, 0, 2, 0]), frame(9, 4, 1, [0x88])
+        frame(9, 0, 1, [])
+    ]
+    for f in bad { assert is_fault(f) }
+}
+
+test "HTTP/2: padding and priorities are left out" {
+    let got = heard(after_start([
+        frame(1, 0x2c, 1, [2, 0, 0, 0, 9, 200, 0x88, 7, 7]), frame(0, 8, 1, [3, 120, 121, 0, 0, 0])
+        frame(0, 9, 1, [1, 122, 0]), frame(0, 9, 3, [0]), frame(0, 1, 5, [])
+        frame(5, 12, 1, [1, 0, 0, 0, 2, 0x88, 9])
+    ]))
+    assert got == [
+        .Head(1, false, false, ":status=200;"), .Body(1, true, [120, 121, 122]), .Body(3, true, [])
+        .Body(5, true, []), .Push(1, 2, ":status=200;")
+    ]
+}
+
+test "HTTP/2: fields can go on, but nothing may come between" {
+    let first = frame(1, 1, 1, [0x88, 0, 1])
+    let got = heard(after_start([first.clone(), frame(9, 0, 1, [97]), frame(9, 4, 1, [1, 98])]))
+    assert got == [.Part(.Piece), .Part(.Piece), .Head(1, true, false, ":status=200;a=b;")]
+    let ping = frame(6, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0])
+    for f in [frame(9, 4, 3, [97, 0]), frame(0, 0, 1, []), ping] {
+        assert heard(after_start([first.clone(), f.clone()])) == [.Part(.Piece), .Fault(false)]
+    }
+    // Two blocks in a row use the same memory.
+    let again = heard(after_start([
+        first.clone(), frame(9, 4, 1, [97, 1, 98]), first, frame(9, 4, 1, [99, 0])
+    ]))
+    assert again[3] == .Head(1, true, false, ":status=200;c=;")
+}
+
+test "HTTP/2: limits hold, and the other side can raise them" {
+    let long = [0u8 for _ in 0..16_385]
+    assert is_fault(frame(0, 0, 1, long)) && !is_fault(frame(0, 0, 1, long[..16_384]))
+    let h = centrifuge.Http2.new()
+    let _ = listen(mut h, 0, frame(4, 0, 0, [0, 5, 0, 0, 64, 1, 0, 1, 0, 0, 16, 1]), .None)
+    let got = listen(mut h, 1, after_start([frame(0, 1, 1, long)]), .None)
+    assert got == [.Body(1, true, long.clone())]
+    // That was only for the other side.
+    assert listen(mut h, 0, frame(0, 1, 1, long), .None) == [.Fault(false)]
+    // A table of 4,097 bytes.
+    let more = frame(1, 4, 1, [0x3f, 0xe2, 0x1f, 0x88])
+    assert listen(mut h, 1, more, .None) == [.Head(1, false, false, ":status=200;")]
+    assert is_fault(more)
+    let many: Vec<Vec<u8>> = [frame(1, 0, 1, [])]
+    for _ in 0..4 { many.push(frame(9, 0, 1, long[..16_384])) }
+    assert heard(after_start(many)) == [.Part(.Piece) for _ in 0..5]
+    many.push(frame(9, 0, 1, [0]))
+    assert heard(after_start(many))[5] == .Fault(true)
+}
+
+/// A block with these fields, without packing.
+fn block(s: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for x in s.split("|") {
+        let at = x.find_from("=", 0) catch { std.NotFound { .. } => x.len() }
+        b.push(0)
+        b.push(at.to_u8())
+        for i in 0..at { b.push(x.byte(i)) }
+        let rest = x.len() - std.num.min(x.len(), at + 1)
+        b.push(rest.to_u8())
+        for i in at + 1..at + 1 + rest { b.push(x.byte(i)) }
+    }
+    b
+}
+
+fn is_malformed(s: str) -> bool {
+    heard(after_start([frame(1, 4, 1, block(s))]))[0] is .Head(_, _, true, _)
+}
+
+test "HTTP/2: messages that the RFC wants refused are malformed" {
+    let get = ":method=GET|:scheme=http|:path=/"
+    let connect = ":method=CONNECT|:authority=a"
+    let good = [
+        get.clone(), "$get|:authority=a|x=y", ":status=200|a=b", "a=b", "$get|te=trailers"
+        connect.clone(), "$connect|:protocol=websocket|:scheme=http|:path=/"
+    ]
+    for x in good { assert !is_malformed(x) }
+    let bad = [
+        ":method=GET|:scheme=http", ":method=GET|:scheme=http|:path=", "$get|:path=/", "a=b|$get"
+        "$get|:status=200", "$get|:other=1", "$get|A=b", "$get|a b=c", "$get|a:b=c", "$get|=c"
+        "$get|a=b\rc", "$get|a=b\nc", "$get|a=b\0c", "$get|a= b", "$get|a=b\t", "$get|te=gzip"
+        "$get|connection=close", "$get|transfer-encoding=chunked", "$get|upgrade=x"
+        "$get|keep-alive=1", "$get|proxy-connection=x", "$connect|:scheme=http|:path=/"
+        ":method=CONNECT", "$get|:protocol=x", "$get|\u{7f}=c", ":status=200|:status=200"
+    ]
+    for x in bad { assert is_malformed(x) }
+}
+
+test "HTTP/2 is known by its first bytes" {
+    assert centrifuge.speech(b"PRI * HTTP/2.0") == .Http2 && centrifuge.speech(b"PRI") == .TooFew
+    assert centrifuge.speech(frame(4, 0, 0, [0, 3, 0, 0, 0, 1])) == .Http2
+    assert centrifuge.speech(frame(4, 0, 0, [])[..8]) == .TooFew
+    for f in [frame(4, 1, 0, []), frame(4, 0, 0, [1]), frame(4, 0, 1, []), frame(1, 0, 0, [])] {
+        assert centrifuge.speech(f) == .Other
+    }
+}
+
+/// Frames of a server for some streams, all mixed, and what has to be heard.
+fn talk(mut d: Dice, mut want: Vec<Heard>) -> Vec<u8> {
+    let b = after_start([])
+    for n in 0..1 + d.below(8) {
+        let stream = (2 * n + 1).to_u32()
+        let end = d.below(3) == 0
+        // Each field is known from before, or new and kept.
+        let value = 97 + d.below(26).to_u8()
+        let data: Vec<u8> = [0x88, 0x40, 1, 120, 1, value, 0xbe]
+        let text = ":status=200;x=${std.text.from_utf8([value]) ?? ""};"
+        want_pieces(mut want, mut d, mut b, stream, end, data)
+        want.push(.Head(stream, end, false, "${text}x=${std.text.from_utf8([value]) ?? ""};"))
+        if end { continue }
+        let body: Vec<u8> = []
+        let pieces = d.below(4)
+        for i in 0..=pieces {
+            let size = d.below(3) * d.below(80)
+            let more = [d.roll().to_u8() for _ in 0..size]
+            let pad = d.below(2) * d.below(200)
+            let out: Vec<u8> = if pad > 0 { [pad.to_u8()] } else { [] }
+            out.push_bytes(more)
+            for _ in 0..pad { out.push(0) }
+            let last: u8 = if i == pieces { 1 } else { 0 }
+            b.push_bytes(frame(0, last + if pad > 0 { 8 } else { 0 }, stream, out))
+            body.push_bytes(more)
+        }
+        want.push(.Body(stream, true, body))
+    }
+    b
+}
+
+/// Writes a block in one frame, or in several.
+fn want_pieces(
+    mut want: Vec<Heard>, mut d: Dice, mut b: Vec<u8>, stream: u32, end: bool, data: Vec<u8>
+) {
+    let flag: u8 = if end { 1 } else { 0 }
+    let cut = d.below(data.len() + 1)
+    if d.below(2) == 0 { b.push_bytes(frame(1, flag + 4, stream, data)); return }
+    b.push_bytes(frame(1, flag, stream, data[..cut]))
+    b.push_bytes(frame(9, 4, stream, data[cut..]))
+    want.push(.Part(.Piece))
+}
+
+test "HTTP/2: made-up connections are heard as they were said, in any pieces" (seed: u64) {
+    let d = Dice { state: seed }
+    for _ in 0..20 {
+        let want: Vec<Heard> = []
+        let b = talk(mut d, mut want)
+        assert heard(b) == want
+        let h = centrifuge.Http2.new()
+        assert listen(mut h, 1, b, .Some(Dice { state: d.roll() })) == want
+    }
+}
+
+test "HTTP/2: damaged connections end, and pieces change nothing" (seed: u64) {
+    let d = Dice { state: seed }
+    let (faults, whole): (u64, u64) = (0, 0)
+    for _ in 0..40 {
+        let want: Vec<Heard> = []
+        let b = talk(mut d, mut want)
+        for _ in 0..1 + d.below(2) {
+            let i = d.below(b.len())
+            let flip = b[i] ^ (1u8 << d.below(8).to_u8())
+            b[i] = if d.below(2) == 0 { d.roll().to_u8() } else { flip }
+        }
+        let all = heard(b)
+        let h = centrifuge.Http2.new()
+        assert all == listen(mut h, 1, b, .Some(Dice { state: d.roll() }))
+        if all.len() > 0 && all[all.len() - 1] is .Fault(_) { faults += 1 } else { whole += 1 }
+    }
+    // Only shows that both were tried. By chance there can be few of them.
+    assert faults > 0 && whole > 0
+}

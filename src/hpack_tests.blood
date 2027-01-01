@@ -1,0 +1,289 @@
+/// Tests of HPACK, with the examples of the RFC and with an encoder that has a table of its own.
+namespace centrifuge.hpack_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+fn from_hex(s: str) -> Vec<u8> {
+    [digit(s.byte(2 * i)) * 16 + digit(s.byte(2 * i + 1)) for i in 0..s.len() / 2]
+}
+
+fn lines(h: centrifuge.Hpack) -> str {
+    let out = ""
+    let all = h.fields()
+    while all.next() is .Some(f) {
+        for c in f.name { out.push_scalar(c.to_u32()) }
+        out.push(": ")
+        for c in f.value { out.push_scalar(c.to_u32()) }
+        out.push("\n")
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+fn read(mut h: centrifuge.Hpack, b: [u8], allowed: u64) fails { centrifuge.Fault } {
+    h.read(b, allowed)?
+}
+
+/// Reads one block with a new table, and gives its fields.
+fn once(b: [u8]) -> str fails { centrifuge.Fault } {
+    let h = centrifuge.Hpack.new()
+    h.read(b, 4_096)?
+    lines(h)
+}
+
+test "HPACK: the examples of the RFC" {
+    let h = centrifuge.Hpack.new()
+    let group: u64 = 0
+    for x in centrifuge.hpack_examples_tests.all() {
+        if x.group != group {
+            group = x.group
+            h = centrifuge.Hpack.new()
+            // The answers are for a table of 256 bytes.
+            if group >= 5 { read(mut h, [0x3f, 0xe1, 1], 4_096)? }
+        }
+        read(mut h, from_hex(x.block), 4_096)?
+        assert lines(h) == x.fields
+        assert h.table_size() == x.size
+    }
+    assert group == 6
+}
+
+test "HPACK: the whole static table" {
+    assert once([0x81])? == ":authority: \n" && once([0x82])? == ":method: GET\n"
+    assert once([0x90])? == "accept-encoding: gzip, deflate\n"
+    assert once([0xbd])? == "www-authenticate: \n"
+    for i in 1u8..=61 { assert once([128 + i])?.len() > 5 }
+    for b in [[0x80u8].to_vec(), [0xbe], [0x40], [0xff, 0x80], [0x7e, 1, 97]] {
+        assert (try once(b)).is_err()
+    }
+}
+
+test "HPACK: secret fields are marked, and aren't kept" {
+    let h = centrifuge.Hpack.new()
+    read(mut h, [0x10, 1, 97, 1, 98, 0x00, 1, 99, 0], 4_096)?
+    let all = h.fields()
+    assert all.next() is .Some(f) && f.secret && f.is("a") && f.value.eq(b"b") && !f.is("b")
+    assert all.next() is .Some(f) && !f.secret && f.is("c") && f.value.len() == 0
+    assert all.next() is .None && h.table_size() == 0
+    assert h.field("c") is .Some(v) && v.len() == 0
+    assert h.field("d") is .None && h.field("ab") is .None
+}
+
+test "HPACK: wrong padding and the end code are faults" {
+    // "a" is 00011, so there are 3 ones behind it.
+    assert once([0, 0x81, 0x1f, 0])? == "a: \n"
+    for b in [[0u8, 0x81, 0x1e, 0].to_vec(), [0, 0x82, 0x1f, 0xff, 0], [0, 0x81, 0xff, 0]] {
+        assert (try once(b)) is .Err(f) && f.why is .Value
+    }
+    assert (try once([0, 0x84, 0xff, 0xff, 0xff, 0xff, 0])).is_err()
+    assert (try once([0, 0x85, 0xff, 0xff, 0xff, 0xff, 0xff, 0])).is_err()
+}
+
+test "HPACK: numbers" {
+    let long: Vec<u8> = [0, 0x7f, 0x80, 1]
+    for _ in 0..255 { long.push(97) }
+    long.push(0)
+    assert once(long)?.len() == 255 + 3
+    for b in [[0u8, 0x7f].to_vec(), [0, 0x7f, 0x80]] {
+        assert (try once(b)) is .Err(f) && f.why is .Short
+    }
+    assert (try once([0, 0x7f, 0x80, 0x80, 0x80, 0x80, 0])) is .Err(f) && f.why is .Value
+    assert (try once([0, 3, 97, 97])) is .Err(f) && f.why is .Short
+    assert (try once([0, 1, 97])) is .Err(f) && f.why is .Short
+}
+
+test "HPACK: the size of the table changes only where it may" {
+    let h = centrifuge.Hpack.new()
+    read(mut h, [0x40, 1, 97, 1, 98], 4_096)?
+    assert h.table_size() == 34
+    // Away with all, and back to the old size.
+    read(mut h, [0x20, 0x3f, 0xe1, 0x1f], 4_096)?
+    assert h.table_size() == 0
+    assert (try h.read([0x3f, 0xe2, 0x1f], 4_096)) is .Err(f) && f.why is .Value
+    read(mut h, [0x3f, 0xe2, 0x1f], 4_097)?
+    assert (try h.read([0x82, 0x20], 4_096)) is .Err(f) && f.why is .Value
+    let small = centrifuge.Hpack.new(4_096)
+    assert (try small.read([0x3f, 0xe2, 0x1f], 9_999)) is .Err(f) && f.why is .Large
+}
+
+test "HPACK: a few bytes can't become many" {
+    let h = centrifuge.Hpack.new(4_096)
+    let b: Vec<u8> = [0x40, 1, 97, 0x7f, 0xe9, 6]
+    for _ in 0..1_000 { b.push(98) }
+    read(mut h, b, 4_096)?
+    read(mut h, [0xbe, 0xbe, 0xbe], 4_096)?
+    assert (try h.read([0xbe, 0xbe, 0xbe, 0xbe], 4_096)) is .Err(f) && f.why is .Large
+    // Small ones count too. 128 of them are 4,096 bytes even without any text.
+    let empty = [0u8 for _ in 0..3 * 128]
+    let many = centrifuge.Hpack.new(4_096)
+    read(mut many, empty, 4_096)?
+    empty.push_bytes([0, 0, 0])
+    assert (try many.read(empty, 4_096)) is .Err(f) && f.why is .Large
+}
+
+/// An encoder with the table as the RFC describes it: the newest field is the first.
+struct Encoder { table: Vec<(Vec<u8>, Vec<u8>)>, most: u64 = 4_096 }
+
+fn Encoder.fit(mut e: Encoder) {
+    let size: u64 = 0
+    for i in 0..e.table.len() {
+        size += e.table[i].0.len() + e.table[i].1.len() + 32
+        if size > e.most { e.table.truncate(i); return }
+    }
+}
+
+fn number(mut out: Vec<u8>, first: u8, bits: u64, n: u64) {
+    let most = (1u64 << bits) - 1
+    if n < most { out.push(first | n.to_u8()); return }
+    out.push(first | most.to_u8())
+    let rest = n - most
+    while rest >= 128 { out.push((rest % 128 + 128).to_u8()); rest = rest / 128 }
+    out.push(rest.to_u8())
+}
+
+/// The code of a symbol, and its length.
+fn code(symbol: u8) -> (u64, u64) {
+    let place: u64 = 0
+    while centrifuge.HUFFMAN_SYMBOLS[place] != symbol { place += 1 }
+    for size in 5u64..=30 {
+        let c = place.to_i64() - centrifuge.HUFFMAN_BASES[size]
+        if c >= 0 && (c.to_u64() << (32 - size)) < centrifuge.HUFFMAN_LIMITS[size] {
+            return (c.to_u64(), size)
+        }
+    }
+    (0, 0)
+}
+
+fn string(mut out: Vec<u8>, s: [u8], packed: bool) {
+    if !packed { number(mut out, 0, 7, s.len()); out.push_bytes(s); return }
+    let bits: Vec<bool> = []
+    for c in s {
+        let (x, size) = code(c)
+        for i in 0..size { bits.push((x >> (size - 1 - i)) & 1 == 1) }
+    }
+    while bits.len() % 8 != 0 { bits.push(true) }
+    number(mut out, 128, 7, bits.len() / 8)
+    for i in 0..bits.len() / 8 {
+        let x: u8 = 0
+        for j in 0u64..8 { x = x * 2 + if bits[8 * i + j] { 1 } else { 0 } }
+        out.push(x)
+    }
+}
+
+fn word(mut d: Dice, most: u64) -> Vec<u8> {
+    let any = d.below(4) == 0
+    [if any { d.roll().to_u8() } else { 97 + d.below(26).to_u8() } for _ in 0..d.below(most)]
+}
+
+/// Writes a field in one of the ways there are, and keeps the table.
+fn Encoder.field(
+    mut e: Encoder, mut out: Vec<u8>, mut d: Dice
+) -> (Vec<u8>, Vec<u8>) fails { std.NotFound } {
+    let known = d.below(e.table.len() + 1)
+    if known < e.table.len() && d.below(2) == 0 {
+        number(mut out, 128, 7, 62 + known)
+        return e.table[known].clone()
+    }
+    let kind = d.below(4)
+    let (first, bits): (u8, u64) = match kind { 0 => (0, 4), 1 => (16, 4), _ => (64, 6) }
+    let most = if d.below(20) == 0 { 2_000 } else { 30 }
+    let value = word(mut d, most)
+    let name = if known < e.table.len() {
+        number(mut out, first, bits, 62 + known)
+        e.table[known].0.clone()
+    } else {
+        let name = word(mut d, 20)
+        out.push(first)
+        string(mut out, name, d.below(2) == 0)
+        name
+    }
+    string(mut out, value, d.below(2) == 0)
+    if kind >= 2 { e.table.insert(0, (name.clone(), value.clone()))?; e.fit() }
+    (name, value)
+}
+
+test "HPACK: a large field doesn't overwrite the ones that stay" {
+    let h = centrifuge.Hpack.new(4_096)
+    for (letter, size) in [(97u8, 499u64), (98, 1_699), (99, 1_999)] {
+        let b: Vec<u8> = [0x40, 1, letter]
+        number(mut b, 0, 7, size)
+        for _ in 0..size { b.push(letter) }
+        read(mut h, b, 4_096)?
+    }
+    // The last two are still there, one behind the other.
+    assert h.table_size() == 1_700 + 2_000 + 64
+    read(mut h, [0xbf], 4_096)?
+    assert h.field("b") is .Some(v) && v.eq([98u8 for _ in 0..1_699])
+    read(mut h, [0xbe], 4_096)?
+    assert h.field("c") is .Some(v) && v.eq([99u8 for _ in 0..1_999])
+}
+
+test "HPACK: what was packed comes out, however the table changes" (seed: u64) {
+    let d = Dice { state: seed }
+    let h = centrifuge.Hpack.new(4_096)
+    let e = Encoder { table: [] }
+    // Enough for the table to be moved several times.
+    for _ in 0..300 {
+        let b: Vec<u8> = []
+        if d.below(6) == 0 {
+            e.most = d.below(4_097)
+            e.fit()
+            number(mut b, 32, 5, e.most)
+        }
+        let want: Vec<(Vec<u8>, Vec<u8>)> = []
+        let size: u64 = 0
+        for _ in 0..d.below(8) {
+            // One field has up to 2,051 bytes, and all have to stay below the limit.
+            if size > 2_000 { break }
+            let (name, value) = e.field(mut b, mut d)?
+            size += name.len() + value.len() + 32
+            want.push((name, value))
+        }
+        read(mut h, b, 4_096)?
+        let all = h.fields()
+        for (name, value) in want {
+            let .Some(f) = all.next() else { assert false; return }
+            assert f.name.eq(name) && f.value.eq(value)
+        }
+        assert all.next() is .None
+        let held: u64 = 0
+        for (name, value) in e.table { held += name.len() + value.len() + 32 }
+        assert h.table_size() == held && held <= e.most
+    }
+}
+
+test "HPACK: damaged blocks never trap" (seed: u64) {
+    let d = Dice { state: seed }
+    let (good, bad): (u64, u64) = (0, 0)
+    for _ in 0..60 {
+        let h = centrifuge.Hpack.new(4_096)
+        let e = Encoder { table: [] }
+        for _ in 0..4 {
+            let b: Vec<u8> = []
+            for _ in 0..1 + d.below(6) { let _ = e.field(mut b, mut d)? }
+            for _ in 0..d.below(3) { b[d.below(b.len())] = d.roll().to_u8() }
+            if d.below(5) == 0 { b.truncate(d.below(b.len() + 1)) }
+            if (try read(mut h, b, 4_096)) is .Err(f) {
+                assert f.at <= b.len()
+                bad += 1
+                break
+            }
+            good += 1
+            assert h.table_size() <= 4_096
+        }
+    }
+    assert good > 5 && bad > 5
+}

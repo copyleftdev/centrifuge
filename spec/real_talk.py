@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks TLS and HTTP/1 against real programs, over a good link and over a bad one.
+"""Checks TLS, HTTP/1 and HTTP/2 against real programs, over a good link and over a bad one.
 
     spec/real_talk.py WORK [seed]
 
@@ -10,7 +10,7 @@ and repeats packets. tshark gives up on some connections there, so what it says 
 starts. Both need every certificate and every body. It needs an image with
 nginx, curl, openssl, tcpdump, iproute2, ethtool and python3, named in the WEB environment variable.
 """
-import collections, os, pathlib, random, socket, subprocess, sys, threading, time, zlib
+import collections, os, pathlib, random, shutil, socket, subprocess, sys, threading, time, zlib
 
 IMAGE = os.environ.get("WEB", "centrifuge-web")
 TSHARK = os.environ.get("TSHARK", "centrifuge-tshark")
@@ -29,6 +29,13 @@ http {
     location /say { return 200 "said\\n"; }
     location /gone { return 204; }
     location /moved { return 301 /0; }
+  }
+  server {
+    listen 82; http2 on; root /tmp/www; large_client_header_buffers 8 64k;
+    location /say { return 200 "said\\n"; }
+    location /gone { return 204; }
+    location /put/ { root /tmp; dav_methods PUT; }
+    location /wide { return 200 "wide"; WIDE }
   }
   ssl_certificate /tmp/chain.pem; ssl_certificate_key /tmp/key.pem;
   server { listen 443 ssl; server_name small.test; root /tmp/www;
@@ -53,8 +60,11 @@ def inside(seed):
     pathlib.Path("/tmp/www").mkdir()
     for i in range(FILES):
         pathlib.Path(f"/tmp/www/{i}").write_bytes(blob(i))
+    pathlib.Path("/tmp/put").mkdir()
+    pathlib.Path("/tmp/put").chmod(0o777)
     pathlib.Path("/tmp/up").write_bytes(random.Random(seed).randbytes(1_500_000))
-    pathlib.Path("/tmp/nginx.conf").write_text(NGINX)
+    pathlib.Path("/tmp/nginx.conf").write_text(NGINX.replace(
+        "WIDE", "".join(f"add_header X-{i} {str(i) * 3000};" for i in range(9))))
     sh("cd /tmp; openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out one.pem -days 9 "
        "-subj /CN=small.test; for i in $(seq 24); do cat one.pem; done > chain.pem; "
        "chmod 755 /tmp/www; nginx -c /tmp/nginx.conf")
@@ -71,6 +81,7 @@ def record(name):
     time.sleep(1)
     u, t = "http://127.0.0.1", "curl -sk -o /dev/null"
     many = " ".join(f"-o /dev/null {u}/{i}" for i in range(FILES))
+    h, many2 = f"{t} --http2-prior-knowledge", many.replace(u, f"{u}:82")
     site = "--resolve small.test:443:127.0.0.1 https://small.test"
     jobs = [f"curl -s {many}", f"{t} -I {u}/3 --next {t[5:]} {u}/4", f"{t} -r 5-99 {u}/4 {u}/2",
             f"{t} {u}/gone -o /dev/null {u}/moved", f"{t} --compressed {u}/zip/4 {u}/zip/3",
@@ -83,6 +94,12 @@ def record(name):
             f"{t} --curves X25519:P-384 https://127.0.0.1:444/4", f"{t} https://127.0.0.1:445/",
             f"{t} --tlsv1.3 https://127.0.0.1:446/", f"{t} https://127.0.0.1:446/4",
             f"{t} --cert /tmp/one.pem --key /tmp/key.pem https://127.0.0.1:446/4",
+            f"{h} -Z {many2}", f"{h} {many2}", f"{h} -I {u}:82/3 --next {h[5:]} {u}:82/4",
+            f"{h} -T /tmp/up {u}:82/put/up --next {h[5:]} {u}:82/gone",
+            f"{h} -T /tmp/www/4 {u}:82/put/4", f"{h} {u}:82/say",
+            f"{h} {u}:82/wide -o /dev/null {u}:82/wide",
+            f"{h} -H 'X-Long: {'long ' * 5000}end' {u}:82/3 -o /dev/null {u}:82/2",
+            f"timeout 0.2 {h} --limit-rate 20k {u}:82/4", f"{h} -Z -I {many2}",
             "echo | openssl s_client -connect 127.0.0.1:443 -tls1_2 -reconnect",
             "echo | openssl s_client -connect 127.0.0.1:443 -servername small.test "
             "-alpn h2,http/1.1"]
@@ -121,7 +138,7 @@ def ask_tshark(work, name, names):
          "--entrypoint", "sh", TSHARK, "-c",
          f"tshark -n -r /w/{name}.pcap -o tcp.reassemble_out_of_order:TRUE "
          "-o tcp.check_checksum:TRUE "
-         "-d tcp.port==444-446,tls -o http.decompress_body:FALSE "
+         "-d tcp.port==444-446,tls -d tcp.port==82,http2 -o http.decompress_body:FALSE "
          f"-T fields -E separator=/t -E aggregator=@ -e tcp.srcport -e tcp.dstport {args}"],
         check=True, capture_output=True, text=True)
     for line in run.stdout.split("\n"):
@@ -159,6 +176,36 @@ def check_bodies(mine, up):
                 count["the same as the file"] += 1
             else:
                 count["others"] += 1
+    return dict(count)
+
+
+def check_streams(mine, up):
+    """The same for HTTP/2, where every stream has one request and one answer."""
+    count = collections.Counter()
+    for (source, target, name), paths in list(mine.items()):
+        if name != "h2:path":
+            continue
+        by_stream = lambda a, b, n: dict(x.split(" ", 1) for x in mine.get((a, b, n), []))
+        methods, sent = by_stream(source, target, "h2:method"), by_stream(source, target, "h2-body")
+        codes, got = by_stream(target, source, "h2:status"), by_stream(target, source, "h2-body")
+        for stream, path in (x.split(" ") for x in paths):
+            method = methods[stream]
+            body = {"/put/up": up, "/put/4": blob(4)}.get(path, b"")
+            assert sent[stream] == f"{len(body)} {zlib.crc32(body)}", (path, sent[stream])
+            count["uploads the same as the file"] += method == "PUT"
+            if stream not in got:
+                count["given up"] += 1
+                continue
+            if method == "HEAD" or codes[stream] in ("201", "204"):
+                body = b""
+            elif path[1:].isdigit():
+                body = blob(int(path[1:]))
+            else:
+                body = {"/wide": b"wide", "/say": b"said\n"}[path]
+            assert got[stream] == f"{len(body)} {zlib.crc32(body)}", (path, got[stream])
+            count["right"] += 1
+    # One transfer is stopped in the middle, on purpose.
+    assert count["right"] > 40 and count["given up"] <= 1, count
     return dict(count)
 
 
@@ -216,14 +263,19 @@ def compare(exe, work, name, up):
           f"{short} values that tshark doesn't have")
     others = collections.Counter(x[0] for x in lines if "." not in x[0])
     print("bodies", check_bodies(mine, up), dict(others))
+    print("http/2 bodies", check_streams(mine, up))
     versions = collections.Counter(x[3] for x in lines if x[0] == "chosen")
     chains = [len(v) for k, v in mine.items() if k[2] == "tls.handshake.certificate"]
     print("versions", dict(versions), "certificates", chains)
     strange = others["fault"] or others["hole"] or set(chains) != {1, 24}
+    if wrong or strange:
+        # The next run writes over this one.
+        shutil.copy(work / f"{name}.pcap", work / f"differs-{int(time.time())}.pcap")
     return bool(wrong or strange)
 
 
-if sys.argv[1] == "--inside":
-    inside(int(sys.argv[2]))
-else:
-    main()
+if __name__ == "__main__":
+    if sys.argv[1] == "--inside":
+        inside(int(sys.argv[2]))
+    else:
+        main()
