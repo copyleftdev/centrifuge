@@ -1,0 +1,288 @@
+/// DHCP for IPv6 (RFC 8415). Its options can have options inside. `options` has one level of them,
+/// and `walk` has all.
+namespace centrifuge
+
+@derive(Copy)
+pub struct Dhcpv6 { priv raw: [u8] }
+
+const DHCPV6_SIZE: u64 = 4
+const DHCPV6_RELAY_SIZE: u64 = 34
+
+pub fn Dhcpv6.of(b: [u8]) -> Dhcpv6 fails { Fault } {
+    expect_bytes(b, DHCPV6_SIZE)?
+    let d = Dhcpv6 { raw: b }
+    expect_bytes(b, d.fixed_size())?
+    d
+}
+
+/// 1 solicit, 2 advertise, 3 request, 4 confirm, 5 renew, 6 rebind, 7 reply, 8 release, 9 decline,
+/// 10 reconfigure, 11 information, and 12 and 13 for what relays send on and back.
+pub fn Dhcpv6.kind(d: Dhcpv6) -> u8 { d.raw[0] }
+pub fn Dhcpv6.is_relayed(d: Dhcpv6) -> bool { d.raw[0] == 12 || d.raw[0] == 13 }
+
+fn Dhcpv6.fixed_size(d: Dhcpv6) -> u64 {
+    if d.is_relayed() { DHCPV6_RELAY_SIZE } else { DHCPV6_SIZE }
+}
+
+/// Relays have none.
+pub fn Dhcpv6.id(d: Dhcpv6) -> Option<u32> {
+    if d.is_relayed() { .None } else { .Some(std.bytes.load_u24_be(d.raw, 1)) }
+}
+
+@derive(Copy)
+pub struct Dhcpv6Relay {
+    /// How many relays there were before.
+    pub hops: u8
+    /// Tells the server on which link the client is.
+    pub link: [u8]
+    /// Who sent it to the relay.
+    pub peer: [u8]
+}
+
+pub fn Dhcpv6.relay(d: Dhcpv6) -> Option<Dhcpv6Relay> {
+    if !d.is_relayed() { return .None }
+    .Some(Dhcpv6Relay { hops: d.raw[1], link: d.raw[2..18], peer: d.raw[18..34] })
+}
+
+pub fn Dhcpv6.options(d: Dhcpv6) -> Dhcpv6Options {
+    Dhcpv6Options { raw: d.raw[d.fixed_size()..] }
+}
+
+@derive(Copy)
+pub struct Dhcpv6Options { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub struct Dhcpv6Option { pub kind: u16, pub data: [u8] }
+
+pub fn Dhcpv6Options.next(mut o: Dhcpv6Options) -> Option<Dhcpv6Option> fails { Fault } {
+    if o.at == o.raw.len() { return .None }
+    let at = o.at
+    o.at = sized(o.raw, at + 2, 2)?
+    .Some(Dhcpv6Option { kind: std.bytes.load_u16_be(o.raw, at), data: o.raw[at + 4..o.at] })
+}
+
+/// The most levels that `walk` goes down. A message may pass 8 relays (RFC 8415, 7.6), and then
+/// has up to 3 levels of its own.
+pub const DHCPV6_LEVELS: u64 = 12
+
+/// All options of a message, with those inside of an option right after it.
+@derive(Copy)
+pub struct Dhcpv6Walk {
+    priv raw: [u8]
+    priv at: u64
+    /// Where each open level ends.
+    priv ends: [u64; 12]
+    priv level: u64 = 0
+}
+
+@derive(Copy)
+pub struct Dhcpv6Step {
+    /// 0 for the options of the message itself.
+    pub level: u64
+    pub option: Dhcpv6Option
+}
+
+pub fn Dhcpv6.walk(d: Dhcpv6) -> Dhcpv6Walk {
+    Dhcpv6Walk { raw: d.raw, at: d.fixed_size(), ends: [d.raw.len(); 12] }
+}
+
+/// Faults have their place in the whole message.
+pub fn Dhcpv6Walk.next(mut w: Dhcpv6Walk) -> Option<Dhcpv6Step> fails { Fault } {
+    while w.at == w.ends[w.level] {
+        if w.level == 0 { return .None }
+        w.level -= 1
+    }
+    let (at, level) = (w.at, w.level)
+    let inside = w.raw[..w.ends[level]]
+    let end = sized(inside, at + 2, 2)?
+    let kind = std.bytes.load_u16_be(inside, at)
+    let option = Dhcpv6Option { kind, data: inside[at + 4..end] }
+    w.at = end
+    if inner_size(kind, inside[at + 4..end]) is .Some(size) {
+        if at + 4 + size > end { fail Fault { why: .Short, at: end } }
+        if level + 1 == DHCPV6_LEVELS { fail Fault { why: .Large, at } }
+        w.at = at + 4 + size
+        w.level += 1
+        w.ends[w.level] = end
+    }
+    .Some(Dhcpv6Step { level, option })
+}
+
+/// What an option has before the options inside of it, if it can have any.
+priv fn inner_size(kind: u16, data: [u8]) -> Option<u64> {
+    match kind {
+        3 | 25 => .Some(12)
+        4 => .Some(4)
+        5 => .Some(24)
+        26 => .Some(25)
+        9 => .Some(
+            if data.len() > 0 && (data[0] == 12 || data[0] == 13) { DHCPV6_RELAY_SIZE } else {
+                DHCPV6_SIZE
+            }
+        )
+        _ => .None
+    }
+}
+
+@derive(Copy)
+pub enum Dhcpv6Data {
+    Client(Duid)
+    Server(Duid)
+    /// The addresses for one interface of the client, or its prefixes, are in the options. The
+    /// times say when to ask again. Temporary addresses have none.
+    Lease { id: u32, renew: u32, rebind: u32, options: Dhcpv6Options }
+    Temporary { id: u32, options: Dhcpv6Options }
+    Address { address: [u8], preferred: u32, valid: u32, options: Dhcpv6Options }
+    Prefix { bits: u8, prefix: [u8], preferred: u32, valid: u32, options: Dhcpv6Options }
+    /// The kinds of options that the client wants, 2 bytes each.
+    Wanted([u8])
+    Preference(u8)
+    /// For how long the client has tried, in hundredths of a second.
+    Elapsed(u16)
+    /// The message of another relay, or that of the client.
+    Relayed(Dhcpv6)
+    /// 0 is good.
+    Status { code: u16, text: [u8] }
+    /// 16 bytes each.
+    Addresses([u8])
+    Names(DhcpNames)
+    /// The name that the client wants to have. It may be only the start of one.
+    ClientName { flags: u8, name: [u8] }
+    Vendor { enterprise: u32, options: Dhcpv6Options }
+    Time(u32)
+    Text([u8])
+    /// It says all by being there.
+    Mark
+    Other
+}
+
+/// Reads the value of an option. Faults have their place in `data`.
+pub fn Dhcpv6Option.read(o: Dhcpv6Option) -> Dhcpv6Data fails { Fault } {
+    let b = o.data
+    match o.kind {
+        1 => .Client(Duid.of(b)?)
+        2 => .Server(Duid.of(b)?)
+        3 | 4 | 5 | 25 | 26 => lease(o.kind, b)?
+        6 => { if b.len() > 0 { groups(b, 2)? }; .Wanted(b) }
+        7 => { sized_as(b, 1)?; .Preference(b[0]) }
+        8 => { sized_as(b, 2)?; .Elapsed(std.bytes.load_u16_be(b, 0)) }
+        9 => .Relayed(Dhcpv6.of(b)?)
+        12 => { sized_as(b, 16)?; .Addresses(b) }
+        13 => {
+            expect_bytes(b, 2)?
+            .Status { code: std.bytes.load_u16_be(b, 0), text: b[2..] }
+        }
+        14 | 20 => { sized_as(b, 0)?; .Mark }
+        17 => {
+            expect_bytes(b, 4)?
+            .Vendor {
+                enterprise: std.bytes.load_u32_be(b, 0), options: Dhcpv6Options { raw: b[4..] }
+            }
+        }
+        22 | 23 | 27 | 28 | 31 | 88 => { groups(b, 16)?; .Addresses(b) }
+        21 | 24 | 29 | 30 | 64 => .Names(DhcpNames { raw: b })
+        32 | 82 | 83 => { sized_as(b, 4)?; .Time(std.bytes.load_u32_be(b, 0)) }
+        39 => { expect_bytes(b, 1)?; .ClientName { flags: b[0], name: b[1..] } }
+        59 | 103 | 112 => .Text(b)
+        _ => .Other
+    }
+}
+
+/// What belongs to an interface, and may have options inside.
+priv fn lease(kind: u16, b: [u8]) -> Dhcpv6Data fails { Fault } {
+    let size = inner_size(kind, b) ?? 0
+    expect_bytes(b, size)?
+    let options = Dhcpv6Options { raw: b[size..] }
+    match kind {
+        3 | 25 => .Lease {
+            id: std.bytes.load_u32_be(b, 0), renew: std.bytes.load_u32_be(b, 4)
+            rebind: std.bytes.load_u32_be(b, 8), options
+        }
+        4 => .Temporary { id: std.bytes.load_u32_be(b, 0), options }
+        5 => .Address {
+            address: b[..16], preferred: std.bytes.load_u32_be(b, 16)
+            valid: std.bytes.load_u32_be(b, 20), options
+        }
+        _ => {
+            if b[8] > 128 { fail Fault { why: .Value, at: 8 } }
+            .Prefix {
+                bits: b[8], prefix: b[9..25], preferred: std.bytes.load_u32_be(b, 0)
+                valid: std.bytes.load_u32_be(b, 4), options
+            }
+        }
+    }
+}
+
+/// How a client or a server is known, for as long as it lives. Compare it as a whole.
+@derive(Copy)
+pub struct Duid { pub raw: [u8] }
+
+@derive(Copy)
+pub enum DuidKind {
+    /// Made from an address of hardware, and maybe the time, in seconds since 2000.
+    Hardware { kind: u16, address: [u8], time: Option<u32> }
+    Enterprise { number: u32, id: [u8] }
+    Uuid([u8])
+    Other(u16)
+}
+
+pub fn Duid.of(b: [u8]) -> Duid fails { Fault } {
+    expect_bytes(b, 2)?
+    // 2 bytes for the kind, and 128 more.
+    if b.len() > 130 { fail Fault { why: .Value, at: 130 } }
+    Duid { raw: b }
+}
+
+pub fn Duid.read(d: Duid) -> DuidKind fails { Fault } {
+    let b = d.raw
+    match std.bytes.load_u16_be(b, 0) {
+        1 => {
+            expect_bytes(b, 8)?
+            let time = std.bytes.load_u32_be(b, 4)
+            .Hardware { kind: std.bytes.load_u16_be(b, 2), address: b[8..], time: .Some(time) }
+        }
+        2 => {
+            expect_bytes(b, 6)?
+            .Enterprise { number: std.bytes.load_u32_be(b, 2), id: b[6..] }
+        }
+        3 => {
+            expect_bytes(b, 4)?
+            .Hardware { kind: std.bytes.load_u16_be(b, 2), address: b[4..], time: .None }
+        }
+        4 => { sized_as(b, 18)?; .Uuid(b[2..]) }
+        kind => .Other(kind)
+    }
+}
+
+/// Names as DNS has them, one behind the other, and never with pointers.
+@derive(Copy)
+pub struct DhcpNames { priv raw: [u8], priv at: u64 = 0 }
+
+/// The next name, as labels that each start with their length. `write_labels` makes text of it.
+pub fn DhcpNames.next(mut n: DhcpNames) -> Option<[u8]> fails { Fault } {
+    if n.at == n.raw.len() { return .None }
+    let start = n.at
+    let at = start
+    // No name has more bytes than this.
+    for _ in 0..NAME_MAX {
+        expect_bytes(n.raw, at + 1)?
+        let size = n.raw[at].to_u64()
+        if size > 63 { fail Fault { why: .Value, at } }
+        at += 1 + size
+        expect_bytes(n.raw, at)?
+        if at - start > NAME_MAX { fail Fault { why: .Value, at: start } }
+        if size == 0 { n.at = at; return .Some(n.raw[start..at]) }
+    }
+    fail Fault { why: .Value, at: start }
+}
+
+/// Writes labels with dots between, as far as they are whole.
+pub fn write_labels(b: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < b.len() && b[at] != 0 && at + 1 + b[at].to_u64() <= b.len() {
+        if at > 0 { out.push_byte('.') }
+        let end = at + 1 + b[at].to_u64()
+        write_label(b[at + 1..end], mut out)
+        at = end
+    }
+}

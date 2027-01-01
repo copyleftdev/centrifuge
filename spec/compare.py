@@ -13,7 +13,7 @@ Each frame ends up in one of these groups:
   other    tshark means something else by a field, for a reason that `explain` gives
   differs  anything else, and each one is to be explained or fixed
 """
-import collections, hashlib, os, pathlib, re, subprocess, sys
+import calendar, collections, hashlib, os, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 IMAGE = os.environ.get("TSHARK", "centrifuge-tshark")
@@ -30,7 +30,7 @@ def fields():
     names = set()
     for f in (ROOT / "examples/spin/src").glob("*.blood"):
         names |= set(re.findall(r'"((?:frame|eth|vlan|llc|sll|arp|ipv?6?|ah|tcp|udp|dns|icmp|mpls|gre|vxlan'
-                                r'|geneve|igmp|sctp)'
+                                r'|geneve|igmp|sctp|dhcp|dhcpv6|ntp)'
                                 r'\.[a-z0-9_.]+)"', f.read_text()))
     for n in ("icmp", "icmpv6"):
         names |= {f"{n}.type", f"{n}.code", f"{n}.checksum", f"{n}.checksum.status"}
@@ -86,9 +86,39 @@ def read_ours(text):
     return files
 
 
+def since_1970(text):
+    """Nanoseconds, or "NULL" for a time that isn't known."""
+    m = re.fullmatch(r"(\w{3}) +(\d+), (\d+) (\d+):(\d+):(\d+)\.(\d{9}) UTC", text)
+    if not m:
+        return text
+    month = "JanFebMarAprMayJunJulAugSepOctNovDec".index(m[1]) // 3 + 1
+    day = calendar.timegm((int(m[3]), month, int(m[2]), int(m[4]), int(m[5]), int(m[6])))
+    return str(day * 10**9 + int(m[7]))
+
+
 def normal(name, value):
+    if name in ("ntp.reftime", "ntp.org", "ntp.rec", "ntp.xmt"):
+        return since_1970(value)
     # tshark doubles every backslash in its output.
     return "." if value == "<Root>" else value.replace("\\\\", "\\")
+
+
+def comparable(name, values, got):
+    """Without what tshark shows under the same name though it is something else."""
+    mode = got.get("ntp.flags.mode")
+    if name == "dhcp.option.type":
+        # Padding and the mark at the end.
+        return [v for v in values if v not in ("0", "255")]
+    if name == "ntp.flags.li" and mode == ["6"]:
+        # Messages for control have no clock, and these bits are always 0.
+        return []
+    if name == "ntp.ctrl.associd" and mode == ["6"]:
+        # The others are in the data, whose form depends on the program.
+        return values[:1]
+    if name in ("ntp.ppoll", "ntp.stratum", "ntp.precision") and mode == ["7"]:
+        # Of the clocks in a list, whose form depends on the program.
+        return []
+    return values
 
 
 def explain(name, mine, theirs, protocols, got, stops):
@@ -102,6 +132,9 @@ def explain(name, mine, theirs, protocols, got, stops):
         return "tshark has other names for these fields in 802.1ad tags"
     if name == "dns.qry.name" and "<Name too long>" in theirs:
         return "a name with a pointer that goes forward, which is refused here"
+    if name.startswith("dhcp.") and "52" in got.get("dhcp.option.type", []) and (
+            sorted(mine) == sorted(theirs)):
+        return "tshark reads options in the server's name before those in the file (RFC 2131, 4.1)"
     if name == "igmp.qqic" and mine == [str(c if c < 128 else (c & 15 | 16) << (c >> 4 & 7) + 3)
                                         for c in map(int, theirs)]:
         return "tshark shows the coded byte, and here it is in seconds as in RFC 3376, 4.1.7"
@@ -134,7 +167,7 @@ def judge(ours, theirs, names):
     wrong, reasons = [], []
     for n in names:
         a = got.get(n, [])
-        b = [normal(n, v) for v in want.get(n, [])]
+        b = comparable(n, [normal(n, v) for v in want.get(n, [])], got)
         if a != b:
             reason = explain(n, a, b, protocols, got, stops)
             if reason:

@@ -1,0 +1,192 @@
+/// NTP, which sets clocks (RFC 5905, and RFC 1305 before it).
+namespace centrifuge
+
+@derive(Copy)
+pub struct Ntp { priv raw: [u8] }
+
+pub const NTP_SIZE: u64 = 48
+const NTP_CONTROL_SIZE: u64 = 12
+const NTP_PRIVATE_SIZE: u64 = 8
+
+/// Takes a whole message, as its end isn't marked inside.
+pub fn Ntp.of(b: [u8]) -> Ntp fails { Fault } {
+    expect_bytes(b, 1)?
+    let n = Ntp { raw: b }
+    expect_bytes(b, n.fixed_size())?
+    n
+}
+
+fn Ntp.fixed_size(n: Ntp) -> u64 {
+    match n.mode() { 6 => NTP_CONTROL_SIZE, 7 => NTP_PRIVATE_SIZE, _ => NTP_SIZE }
+}
+
+/// 1 and 2 are equals, 3 is a client, 4 a server, and 5 tells everybody. Only those have a `time`.
+/// 6 and 7 are for managing a server.
+pub fn Ntp.mode(n: Ntp) -> u8 { n.raw[0] & 7 }
+pub fn Ntp.version(n: Ntp) -> u8 { (n.raw[0] >> 3) & 7 }
+
+@derive(Copy)
+pub struct NtpTime {
+    /// The last minute of the day has 61 seconds if it is 1, and 59 if it is 2. With 3, the clock
+    /// was never set.
+    pub leap: u8
+    /// How far it is from a real clock. 1 has one, and 16 isn't set.
+    pub stratum: u8
+    /// The time between messages, and how exact the clock is, as powers of 2 in seconds.
+    pub poll: i8
+    pub precision: i8
+    /// To the real clock and back, and the largest error, in seconds times 65,536.
+    pub delay: u32
+    pub dispersion: u32
+    /// Where the time is from: 4 letters for stratum 0 and 1, and else often an address.
+    pub source: [u8]
+    /// When the clock was set last.
+    pub set: u64
+    /// When the client sent its question, by its own clock.
+    pub asked: u64
+    /// When the server got it.
+    pub received: u64
+    /// When this was sent.
+    pub sent: u64
+    priv rest: [u8]
+    priv new: bool
+}
+
+pub fn Ntp.time(n: Ntp) -> Option<NtpTime> {
+    if n.mode() >= 6 { return .None }
+    let b = n.raw
+    .Some(NtpTime {
+        leap: b[0] >> 6, stratum: b[1], poll: signed(b[2]), precision: signed(b[3])
+        delay: std.bytes.load_u32_be(b, 4), dispersion: std.bytes.load_u32_be(b, 8)
+        source: b[12..16], set: std.bytes.load_u64_be(b, 16), asked: std.bytes.load_u64_be(b, 24)
+        received: std.bytes.load_u64_be(b, 32), sent: std.bytes.load_u64_be(b, 40)
+        rest: b[NTP_SIZE..], new: n.version() >= 4
+    })
+}
+
+priv fn signed(x: u8) -> i8 {
+    (if x >= 128 { x.to_i16() - 256 } else { x.to_i16() }).to_i8()
+}
+
+/// Nanoseconds since 1970, or nothing for 0, which means that it isn't known. The seconds start
+/// again in 2036, so a time without its highest bit is taken to be after that (RFC 4330, 3). Others
+/// start in 1968, so a few are before 1970.
+pub fn ntp_nanos(t: u64) -> Option<i64> {
+    if t == 0 { return .None }
+    let seconds = (t >> 32).to_i64()
+    // From 1900 to 1970, and from 1970 to 2036.
+    let since = if seconds >= 0x8000_0000 { seconds - 2_208_988_800 } else {
+        seconds + 2_085_978_496
+    }
+    .Some(since * 1_000_000_000 + (((t & 0xffff_ffff) * 1_000_000_000) >> 32).to_i64())
+}
+
+/// Fields after the time, which only version 4 has (RFC 7822), and then what proves who sent it.
+@derive(Copy)
+pub struct NtpExtensions { priv raw: [u8], priv at: u64 = 0, priv new: bool }
+
+/// 0x0104, 0x0204, 0x0304 and 0x0404 are for time that is proven with the keys of TLS (RFC 8915).
+@derive(Copy)
+pub struct NtpExtension { pub kind: u16, pub data: [u8] }
+
+@derive(Copy)
+pub struct NtpProof {
+    pub key: u32
+    /// Empty if the server couldn't check the client's.
+    pub digest: [u8]
+}
+
+pub fn NtpTime.extensions(t: NtpTime) -> NtpExtensions {
+    NtpExtensions { raw: t.rest, new: t.new }
+}
+
+/// Up to this size, what is left is a proof and not a field.
+const NTP_PROOF_MAX: u64 = 24
+
+pub fn NtpExtensions.next(mut e: NtpExtensions) -> Option<NtpExtension> fails { Fault } {
+    let at = e.at
+    let b = e.raw
+    if !e.new || b.len() - at <= NTP_PROOF_MAX && !e.ends_here() { return .None }
+    let size = std.bytes.load_u16_be(b, at + 2).to_u64()
+    if size < 16 || size % 4 != 0 { fail Fault { why: .Value, at: at + 2 } }
+    expect_bytes(b, at + size)?
+    e.at = at + size
+    .Some(NtpExtension { kind: std.bytes.load_u16_be(b, at), data: b[at + 4..e.at] })
+}
+
+/// The last field can be as short as a proof, if there was one before it. Then its length fits.
+priv fn NtpExtensions.ends_here(e: NtpExtensions) -> bool {
+    let left = e.raw.len() - e.at
+    e.at > 0 && left >= 16 && std.bytes.load_u16_be(e.raw, e.at + 2).to_u64() == left
+}
+
+/// What is left after the fields, if there is anything.
+pub fn NtpTime.proof(t: NtpTime) -> Option<NtpProof> fails { Fault } {
+    let all = t.extensions()
+    while all.next()? is .Some(_) {}
+    let at = all.at
+    if at == t.rest.len() { return .None }
+    expect_bytes(t.rest, at + 4)?
+    .Some(NtpProof { key: std.bytes.load_u32_be(t.rest, at), digest: t.rest[at + 4..] })
+}
+
+/// A question about a server, or a part of the answer (RFC 9327).
+@derive(Copy)
+pub struct NtpControl {
+    pub answer: bool
+    pub error: bool
+    /// Another part follows.
+    pub more: bool
+    pub operation: u8
+    pub sequence: u16
+    pub status: u16
+    pub association: u16
+    /// Where this part belongs in the whole answer.
+    pub offset: u16
+    pub data: [u8]
+    /// What follows the data and its padding.
+    pub rest: [u8]
+}
+
+pub fn Ntp.control(n: Ntp) -> Option<NtpControl> fails { Fault } {
+    if n.mode() != 6 { return .None }
+    let b = n.raw
+    let end = NTP_CONTROL_SIZE + std.bytes.load_u16_be(b, 10).to_u64()
+    expect_bytes(b, end)?
+    .Some(NtpControl {
+        answer: b[1] & 0x80 != 0, error: b[1] & 0x40 != 0, more: b[1] & 0x20 != 0
+        operation: b[1] & 31, sequence: std.bytes.load_u16_be(b, 2)
+        status: std.bytes.load_u16_be(b, 4), association: std.bytes.load_u16_be(b, 6)
+        offset: std.bytes.load_u16_be(b, 8), data: b[NTP_CONTROL_SIZE..end]
+        rest: b[std.num.min(b.len(), (end + 3) / 4 * 4)..]
+    })
+}
+
+/// A question or an answer of one program only, `ntpd`. Small questions could have large answers,
+/// so these were used for attacks.
+@derive(Copy)
+pub struct NtpPrivate {
+    pub answer: bool
+    pub more: bool
+    pub signed: bool
+    pub sequence: u8
+    pub program: u8
+    pub operation: u8
+    pub error: u8
+    /// How many items there are, and how long each is.
+    pub count: u16
+    pub size: u16
+    /// The items, and anything behind them.
+    pub data: [u8]
+}
+
+pub fn Ntp.private(n: Ntp) -> Option<NtpPrivate> {
+    if n.mode() != 7 { return .None }
+    let b = n.raw
+    let (count, size) = (std.bytes.load_u16_be(b, 4), std.bytes.load_u16_be(b, 6))
+    .Some(NtpPrivate {
+        answer: b[0] & 0x80 != 0, more: b[0] & 0x40 != 0, signed: b[1] & 0x80 != 0
+        sequence: b[1] & 127, program: b[2], operation: b[3], error: (count >> 12).to_u8()
+        count: count & 0xfff, size: size & 0xfff, data: b[NTP_PRIVATE_SIZE..]
+    })
+}

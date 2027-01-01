@@ -1,0 +1,266 @@
+/// The fields of DHCP and NTP.
+namespace centrifuge_spin
+
+fn show_dhcp(mut out: std.bytes.Bytes, d: centrifuge.Dhcp) fails { centrifuge.Fault } {
+    put(mut out, "dhcp.type", d.operation().to_u64())
+    put_hex(mut out, "dhcp.hw.type", d.hardware_kind().to_u64(), 2)
+    put(mut out, "dhcp.hw.len", d.hardware_length().to_u64())
+    put(mut out, "dhcp.hops", d.hops().to_u64())
+    put_hex(mut out, "dhcp.id", d.id().to_u64(), 8)
+    put(mut out, "dhcp.secs", d.seconds().to_u64())
+    put_hex(mut out, "dhcp.flags", d.flags().to_u64(), 4)
+    put_flag(mut out, "dhcp.flags.bc", d.broadcast())
+    put_ip(mut out, "dhcp.ip.client", d.client())
+    put_ip(mut out, "dhcp.ip.your", d.yours())
+    put_ip(mut out, "dhcp.ip.server", d.server())
+    put_ip(mut out, "dhcp.ip.relay", d.relay())
+    if d.hardware_kind() == 1 && d.hardware_length() == 6 {
+        put_mac(mut out, "dhcp.hw.mac_addr", d.hardware())
+    }
+    if d.server_name().len() > 0 { put_text(mut out, "dhcp.server", d.server_name()) }
+    if d.file().len() > 0 { put_text(mut out, "dhcp.file", d.file()) }
+    let all = d.options()
+    while all.next()? is .Some(o) {
+        put(mut out, "dhcp.option.type", o.kind.to_u64())
+        put(mut out, "dhcp.option.length", o.data.len())
+        show_dhcp_option(mut out, o.kind, o.read()?)?
+    }
+}
+
+fn show_dhcp_option(
+    mut out: std.bytes.Bytes, kind: u8, x: centrifuge.DhcpData
+) fails { centrifuge.Fault } {
+    match x {
+        .Message(n) => put(mut out, "dhcp.option.dhcp", n.to_u64())
+        .Address(a) => match kind {
+            1 => put_ip(mut out, "dhcp.option.subnet_mask", a)
+            28 => put_ip(mut out, "dhcp.option.broadcast_address", a)
+            50 => put_ip(mut out, "dhcp.option.requested_ip_address", a)
+            54 => put_ip(mut out, "dhcp.option.dhcp_server_id", a)
+            _ => {}
+        }
+        .Addresses(b) => {
+            for i in 0..b.len() / 4 {
+                let a = b[4 * i..4 * i + 4]
+                match kind {
+                    3 => put_ip(mut out, "dhcp.option.router", a)
+                    6 => put_ip(mut out, "dhcp.option.domain_name_server", a)
+                    42 => put_ip(mut out, "dhcp.option.ntp_server", a)
+                    44 => put_ip(mut out, "dhcp.option.netbios_over_tcpip_name_server", a)
+                    _ => {}
+                }
+            }
+        }
+        .Time(t) => match kind {
+            51 => put(mut out, "dhcp.option.ip_address_lease_time", t.to_u64())
+            58 => put(mut out, "dhcp.option.renewal_time_value", t.to_u64())
+            59 => put(mut out, "dhcp.option.rebinding_time_value", t.to_u64())
+            91 => put(mut out, "dhcp.option.client_last_transaction_time", t.to_u64())
+            108 => put(mut out, "dhcp.option.ipv6only_preferred_wait_time", t.to_u64())
+            _ => {}
+        }
+        .Offset(t) => put_signed(mut out, "dhcp.option.time_offset", t.to_i64())
+        .Number(n) => match kind {
+            26 => put(mut out, "dhcp.option.interface_mtu", n.to_u64())
+            46 => put(mut out, "dhcp.option.netbios_over_tcpip_node_type", n.to_u64())
+            57 => put(mut out, "dhcp.option.dhcp_max_message_size", n.to_u64())
+            116 => put(mut out, "dhcp.option.dhcp_auto_configuration", n.to_u64())
+            _ => {}
+        }
+        .Text(b) => match kind {
+            12 => put_text(mut out, "dhcp.option.hostname", b)
+            15 => put_text(mut out, "dhcp.option.domain_name", b)
+            56 => put_text(mut out, "dhcp.option.message", b)
+            60 => put_text(mut out, "dhcp.option.vendor_class_id", b)
+            66 => put_text(mut out, "dhcp.option.tftp_server_name", b)
+            67 => put_text(mut out, "dhcp.option.bootfile_name", b)
+            161 => put_text(mut out, "dhcp.option.mudurl", b)
+            _ => {}
+        }
+        .Flag(yes) => if kind == 19 { put_flag(mut out, "dhcp.option.ip_forwarding", yes) }
+        .Wanted(b) => for k in b { put(mut out, "dhcp.option.request_list_item", k.to_u64()) }
+        .Relay(p) => {
+            let all = p
+            while all.next()? is .Some(o) {
+                let name = "dhcp.option.agent_information_option.suboption"
+                put(mut out, name, o.kind.to_u64())
+            }
+        }
+        .Pairs(b) => if kind == 33 {
+            for i in 0..b.len() / 8 {
+                put_ip(mut out, "dhcp.option.static_route.ip", b[8 * i..8 * i + 4])
+                put_ip(mut out, "dhcp.option.static_route.router", b[8 * i + 4..8 * i + 8])
+            }
+        }
+        .Routes(r) => { let all = r; while all.next()? is .Some(_) {} }
+        // tshark takes any client with 7 bytes to be hardware.
+        .ClientId { kind: of, id } => if of > 0 && of < 48 && id.len() == 6 {
+            put_hex(mut out, "dhcp.hw.type", of.to_u64(), 2)
+            if of == 1 { put_mac(mut out, "dhcp.hw.mac_addr", id) }
+        }
+        .Other => {}
+    }
+}
+
+fn put_signed(mut out: std.bytes.Bytes, name: str, value: i64) {
+    out.push_str("\t$name=")
+    out.push_i64(value)
+}
+
+fn show_dhcpv6(mut out: std.bytes.Bytes, d: centrifuge.Dhcpv6) fails { centrifuge.Fault } {
+    show_dhcpv6_head(mut out, d)
+    let all = d.walk()
+    while all.next()? is .Some(s) {
+        put(mut out, "dhcpv6.option.type", s.option.kind.to_u64())
+        put(mut out, "dhcpv6.option.length", s.option.data.len())
+        show_dhcpv6_option(mut out, s.option.kind, s.option.read()?)?
+    }
+}
+
+fn show_dhcpv6_head(mut out: std.bytes.Bytes, d: centrifuge.Dhcpv6) {
+    put(mut out, "dhcpv6.msgtype", d.kind().to_u64())
+    if d.id() is .Some(id) { put_hex(mut out, "dhcpv6.xid", id.to_u64(), 6) }
+    if d.relay() is .Some(r) {
+        put(mut out, "dhcpv6.hopcount", r.hops.to_u64())
+        put_ip(mut out, "dhcpv6.linkaddr", r.link)
+        put_ip(mut out, "dhcpv6.peeraddr", r.peer)
+    }
+}
+
+fn show_dhcpv6_option(
+    mut out: std.bytes.Bytes, kind: u16, x: centrifuge.Dhcpv6Data
+) fails { centrifuge.Fault } {
+    match x {
+        .Client(d) | .Server(d) => show_duid(mut out, d)?
+        .Lease { id, renew, rebind, .. } => {
+            put_id(mut out, "dhcpv6.iaid", id)
+            put(mut out, "dhcpv6.iaid.t1", renew.to_u64())
+            put(mut out, "dhcpv6.iaid.t2", rebind.to_u64())
+        }
+        .Temporary { id, .. } => put_id(mut out, "dhcpv6.iata", id)
+        .Address { address, preferred, valid, .. } => {
+            put_ip(mut out, "dhcpv6.iaaddr.ip", address)
+            put(mut out, "dhcpv6.iaaddr.pref_lifetime", preferred.to_u64())
+            put(mut out, "dhcpv6.iaaddr.valid_lifetime", valid.to_u64())
+        }
+        .Prefix { bits, prefix, preferred, valid, .. } => {
+            put(mut out, "dhcpv6.iaprefix.pref_lifetime", preferred.to_u64())
+            put(mut out, "dhcpv6.iaprefix.valid_lifetime", valid.to_u64())
+            put(mut out, "dhcpv6.iaprefix.pref_len", bits.to_u64())
+            put_ip(mut out, "dhcpv6.iaprefix.pref_addr", prefix)
+        }
+        .Wanted(b) => for i in 0..b.len() / 2 {
+            let code = std.bytes.load_u16_be(b, 2 * i)
+            put(mut out, "dhcpv6.requested_option_code", code.to_u64())
+        }
+        .Preference(n) => put(mut out, "dhcpv6.option_preference", n.to_u64())
+        // Here it is in milliseconds.
+        .Elapsed(n) => put(mut out, "dhcpv6.elapsed_time", n.to_u64() * 10)
+        .Status { code, text } => {
+            put(mut out, "dhcpv6.status_code", code.to_u64())
+            if text.len() > 0 { put_text(mut out, "dhcpv6.status_msg", text) }
+        }
+        .Addresses(b) => if kind == 23 {
+            for i in 0..b.len() / 16 {
+                put_ip(mut out, "dhcpv6.dns_server", b[16 * i..16 * i + 16])
+            }
+        }
+        .Names(n) => {
+            let all = n
+            while all.next()? is .Some(name) {
+                if kind != 24 { continue }
+                out.push_str("\tdhcpv6.search_list_entry=")
+                centrifuge.write_labels(name, mut out)
+            }
+        }
+        .Vendor { enterprise, .. } => {
+            put(mut out, "dhcpv6.vendoropts.enterprise", enterprise.to_u64())
+        }
+        .ClientName { flags, .. } => {
+            put_hex(mut out, "dhcpv6.client_fqdn_flags", flags.to_u64(), 2)
+        }
+        .Relayed(m) => show_dhcpv6_head(mut out, m)
+        .Time(_) | .Text(_) | .Mark | .Other => {}
+    }
+}
+
+fn put_id(mut out: std.bytes.Bytes, name: str, id: u32) {
+    let b: Vec<u8> = []
+    b.push_u32_be(id)
+    put_bytes(mut out, name, b)
+}
+
+fn show_duid(mut out: std.bytes.Bytes, d: centrifuge.Duid) fails { centrifuge.Fault } {
+    put_bytes(mut out, "dhcpv6.duid.bytes", d.raw)
+    put(mut out, "dhcpv6.duid.type", std.bytes.load_u16_be(d.raw, 0).to_u64())
+    match d.read()? {
+        .Hardware { kind, time, .. } => {
+            let name = if time is .Some(_) { "dhcpv6.duidllt.hwtype" } else {
+                "dhcpv6.duidll.hwtype"
+            }
+            put(mut out, name, kind.to_u64())
+        }
+        .Enterprise { number, id } => {
+            put(mut out, "dhcpv6.duiden.enterprise", number.to_u64())
+            put_bytes(mut out, "dhcpv6.duiden.identifier", id)
+        }
+        .Uuid(b) => put_bytes(mut out, "dhcpv6.duiduuid.bytes", b)
+        .Other(_) => {}
+    }
+}
+
+fn show_ntp(mut out: std.bytes.Bytes, n: centrifuge.Ntp) fails { centrifuge.Fault } {
+    put(mut out, "ntp.flags.vn", n.version().to_u64())
+    put(mut out, "ntp.flags.mode", n.mode().to_u64())
+    if n.control()? is .Some(c) { show_control(mut out, c) }
+    if n.private() is .Some(p) { show_private(mut out, p) }
+    let .Some(t) = n.time() else { return }
+    put(mut out, "ntp.flags.li", t.leap.to_u64())
+    put(mut out, "ntp.stratum", t.stratum.to_u64())
+    put_signed(mut out, "ntp.ppoll", t.poll.to_i64())
+    put_signed(mut out, "ntp.precision", t.precision.to_i64())
+    put(mut out, "ntp.rootdelay", t.delay.to_u64())
+    put(mut out, "ntp.rootdispersion", t.dispersion.to_u64())
+    put_bytes(mut out, "ntp.refid", t.source)
+    put_stamp(mut out, "ntp.reftime", t.set)
+    put_stamp(mut out, "ntp.org", t.asked)
+    put_stamp(mut out, "ntp.rec", t.received)
+    put_stamp(mut out, "ntp.xmt", t.sent)
+    let all = t.extensions()
+    while all.next()? is .Some(e) {
+        put_hex(mut out, "ntp.ext.type", e.kind.to_u64(), 4)
+        put(mut out, "ntp.ext.length", e.data.len() + 4)
+        put_bytes(mut out, "ntp.ext.value", e.data)
+    }
+    if t.proof()? is .Some(p) {
+        put_id(mut out, "ntp.keyid", p.key)
+        if p.digest.len() > 0 { put_bytes(mut out, "ntp.mac", p.digest) }
+    }
+}
+
+fn put_stamp(mut out: std.bytes.Bytes, name: str, t: u64) {
+    match centrifuge.ntp_nanos(t) {
+        .Some(n) => put_signed(mut out, name, n)
+        .None => out.push_str("\t$name=NULL")
+    }
+}
+
+fn show_control(mut out: std.bytes.Bytes, c: centrifuge.NtpControl) {
+    put_flag(mut out, "ntp.ctrl.flags2.r", c.answer)
+    put(mut out, "ntp.ctrl.flags2.error", if c.error { 1 } else { 0 })
+    put(mut out, "ntp.ctrl.flags2.more", if c.more { 1 } else { 0 })
+    put(mut out, "ntp.ctrl.flags2.opcode", c.operation.to_u64())
+    put(mut out, "ntp.ctrl.sequence", c.sequence.to_u64())
+    put(mut out, "ntp.ctrl.associd", c.association.to_u64())
+    put(mut out, "ntp.ctrl.offset", c.offset.to_u64())
+    put(mut out, "ntp.ctrl.count", c.data.len())
+}
+
+fn show_private(mut out: std.bytes.Bytes, p: centrifuge.NtpPrivate) {
+    put_flag(mut out, "ntp.priv.flags.r", p.answer)
+    put(mut out, "ntp.priv.flags.more", if p.more { 1 } else { 0 })
+    put(mut out, "ntp.priv.auth", if p.signed { 1 } else { 0 })
+    put(mut out, "ntp.priv.seq", p.sequence.to_u64())
+    put(mut out, "ntp.priv.impl", p.program.to_u64())
+    put(mut out, "ntp.priv.reqcode", p.operation.to_u64())
+}

@@ -33,6 +33,9 @@ fn show_layer(
         }
         .Igmp => show_igmp(mut out, centrifuge.Igmp.of(b)?, tube.check(frame, i))?
         .Sctp => show_sctp(mut out, centrifuge.Sctp.of(b)?, tube.check(frame, i))?
+        .Dhcp => show_dhcp(mut out, centrifuge.Dhcp.of(b)?)?
+        .Dhcpv6 => show_dhcpv6(mut out, centrifuge.Dhcpv6.of(b)?)?
+        .Ntp => show_ntp(mut out, centrifuge.Ntp.of(b)?)?
         .Dns => show_dns(mut out, centrifuge.Dns.of(b)?)?
     }
 }

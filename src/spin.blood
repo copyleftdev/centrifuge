@@ -25,6 +25,9 @@ pub enum Kind {
     Tcp
     Udp
     Dns
+    Dhcp
+    Dhcpv6
+    Ntp
     Mpls
     Gre
     Vxlan
@@ -216,7 +219,7 @@ priv fn step(frame: [u8], mut l: Layer) -> Next fails { Fault } {
             l = copy
             next
         }
-        .Igmp | .Sctp => {
+        .Igmp | .Sctp | .Dhcp | .Dhcpv6 | .Ntp => {
             let copy = l
             let next = step_rare(b, mut copy)?
             l = copy
@@ -395,7 +398,7 @@ priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
             if u.length() != 0 { l.limit(u.length().to_u64()) }
             if l.body == l.end && !l.cut { return halt(.End) }
             if is_dns(u.source()) || is_dns(u.target()) { return go(.Dns) }
-            by_port(u.target())
+            by_port(u.source(), u.target())
         }
         _ => {
             let _ = Icmp.of(b)?
@@ -409,16 +412,25 @@ priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
 @inline(always)
 priv fn is_dns(port: u16) -> bool { port == 53 || port == 5353 || port == 5355 }
 
-/// Tunnels always have their port as the target. The source is any, to spread the load.
+/// Tunnels always have their port as the target. The source is any, to spread the load, so it only
+/// counts after that.
 @inline(always)
-priv fn by_port(target: u16) -> Next {
+priv fn by_port(source: u16, target: u16) -> Next {
     match target {
         // Linux used 8472 before there was an official number.
         4789 | 8472 => go(.Vxlan)
         6081 => go(.Geneve)
         6635 => go(.Mpls)
         9899 => go(.Sctp)
-        _ => halt(.Data)
+        67 | 68 => go(.Dhcp)
+        123 => go(.Ntp)
+        546 | 547 => go(.Dhcpv6)
+        _ => match source {
+            67 | 68 => go(.Dhcp)
+            123 => go(.Ntp)
+            546 | 547 => go(.Dhcpv6)
+            _ => halt(.Data)
+        }
     }
 }
 
@@ -454,6 +466,9 @@ priv fn step_rare(b: [u8], mut l: Layer) -> Next fails { Fault } {
         l.body += IGMP_SIZE
         return if g.version() is .None { unknown(g.kind().to_u32()) } else { halt(.End) }
     }
+    if l.kind is .Dhcp { let _ = Dhcp.of(b)?; l.body += DHCP_SIZE; return halt(.End) }
+    if l.kind is .Dhcpv6 { l.body += Dhcpv6.of(b)?.fixed_size(); return halt(.End) }
+    if l.kind is .Ntp { l.body += Ntp.of(b)?.fixed_size(); return halt(.End) }
     let _ = Sctp.of(b)?
     l.body += SCTP_SIZE
     halt(if l.body == l.end && !l.cut { .End } else { .Data })
