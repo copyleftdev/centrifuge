@@ -1,0 +1,173 @@
+/// The fields of IGMP and SCTP.
+namespace centrifuge_spin
+
+fn show_igmp(
+    mut out: std.bytes.Bytes, g: centrifuge.Igmp, sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    let .Some(version) = g.version() else { return }
+    put(mut out, "igmp.version", version.to_u64())
+    put_hex(mut out, "igmp.type", g.kind().to_u64(), 2)
+    put_hex(mut out, "igmp.checksum", g.sum().to_u64(), 4)
+    put_check(mut out, "igmp.checksum.status", sum)
+    // Wireshark also shows this byte where it means nothing.
+    let timed = g.kind() == 0x11 && g.code() != 0
+    if version == 2 || timed {
+        put(mut out, "igmp.max_resp", if timed { g.wait() ?? 0 } else { g.code().to_u64() })
+    } else if g.query()? is .Some(_) { put(mut out, "igmp.max_resp", 0) }
+    if g.group() is .Some(a) { put_ip(mut out, "igmp.maddr", a) }
+    if g.query()? is .Some(q) {
+        put_flag(mut out, "igmp.s", q.quiet)
+        put(mut out, "igmp.qrv", q.robustness.to_u64())
+        put(mut out, "igmp.qqic", q.interval)
+        put(mut out, "igmp.num_src", q.sources.len() / 4)
+        put_sources(mut out, q.sources)
+    }
+    let records = g.records()
+    while records.next()? is .Some(r) {
+        put(mut out, "igmp.record_type", r.kind.to_u64())
+        put(mut out, "igmp.aux_data_len", r.extra.len() / 4)
+        put(mut out, "igmp.num_src", r.sources.len() / 4)
+        put_ip(mut out, "igmp.maddr", r.group)
+        put_sources(mut out, r.sources)
+    }
+}
+
+fn put_sources(mut out: std.bytes.Bytes, all: [u8]) {
+    for i in 0..all.len() / 4 { put_ip(mut out, "igmp.saddr", all[4 * i..4 * i + 4]) }
+}
+
+fn show_sctp(
+    mut out: std.bytes.Bytes, s: centrifuge.Sctp, sum: centrifuge.Check
+) fails { centrifuge.Fault } {
+    put(mut out, "sctp.srcport", s.source().to_u64())
+    put(mut out, "sctp.dstport", s.target().to_u64())
+    put_hex(mut out, "sctp.verification_tag", s.tag().to_u64(), 8)
+    put_hex(mut out, "sctp.checksum", s.sum().to_u64(), 8)
+    put_check(mut out, "sctp.checksum.status", sum)
+    let chunks = s.chunks()
+    while chunks.next()? is .Some(c) {
+        put(mut out, "sctp.chunk_type", c.kind.to_u64())
+        put_hex(mut out, "sctp.chunk_flags", c.flags.to_u64(), 2)
+        put(mut out, "sctp.chunk_length", c.end - c.at)
+        show_chunk(mut out, c.read()?)?
+    }
+}
+
+fn show_chunk(
+    mut out: std.bytes.Bytes, c: centrifuge.SctpBody
+) fails { centrifuge.Fault } {
+    match c {
+        .Data(d) => show_sctp_data(mut out, d)
+        .Init(i) => show_init(mut out, "init", i)?
+        .InitAck(i) => show_init(mut out, "initack", i)?
+        .Sack(s) => {
+            put(mut out, "sctp.sack_cumulative_tsn_ack_raw", s.number.to_u64())
+            put(mut out, "sctp.sack_a_rwnd", s.window.to_u64())
+            put(mut out, "sctp.sack_number_of_gap_blocks", s.blocks.len() / 4)
+            put(mut out, "sctp.sack_number_of_duplicated_tsns", s.twice.len() / 4)
+            for i in 0..s.blocks.len() / 4 {
+                let from = std.bytes.load_u16_be(s.blocks, 4 * i)
+                put(mut out, "sctp.sack_gap_block_start", from.to_u64())
+                let to = std.bytes.load_u16_be(s.blocks, 4 * i + 2)
+                put(mut out, "sctp.sack_gap_block_end", to.to_u64())
+            }
+            for i in 0..s.twice.len() / 4 {
+                let n = std.bytes.load_u32_be(s.twice, 4 * i)
+                put(mut out, "sctp.sack_duplicate_tsn", n.to_u64())
+            }
+        }
+        .Heartbeat(p) | .HeartbeatAck(p) | .Streams(p) => show_parameters(mut out, p)?
+        .Abort { causes, .. } | .Error(causes) => {
+            let all = causes
+            while all.next()? is .Some(x) {
+                put_hex(mut out, "sctp.cause_code", x.kind.to_u64(), 4)
+                put(mut out, "sctp.cause_length", x.data.len() + 4)
+            }
+        }
+        .Shutdown(n) => put(mut out, "sctp.shutdown_cumulative_tsn_ack", n.to_u64())
+        .ShutdownComplete { reflected } => {
+            put_flag(mut out, "sctp.shutdown_complete_t_bit", reflected)
+        }
+        .Cookie(b) => put_bytes(mut out, "sctp.cookie", b)
+        .Congestion(n) => put(mut out, "sctp.ecne_lowest_tsn", n.to_u64())
+        .Slower(n) => put(mut out, "sctp.cwr_lowest_tsn", n.to_u64())
+        _ => show_newer_chunk(mut out, c)?
+    }
+}
+
+fn show_newer_chunk(
+    mut out: std.bytes.Bytes, c: centrifuge.SctpBody
+) fails { centrifuge.Fault } {
+    match c {
+        .Auth { key, method, proof } => {
+            put(mut out, "sctp.shared_key_id", key.to_u64())
+            put(mut out, "sctp.hmac_id", method.to_u64())
+            put_bytes(mut out, "sctp.hmac", proof)
+        }
+        .Addresses { serial, parameters } => {
+            put_hex(mut out, "sctp.asconf_seq_nr_number", serial.to_u64(), 8)
+            show_parameters(mut out, parameters)?
+        }
+        .AddressesAck { serial, parameters } => {
+            put_hex(mut out, "sctp.asconf_ack_seq_nr_number", serial.to_u64(), 8)
+            show_parameters(mut out, parameters)?
+        }
+        .Forward { number, long: false, streams } => {
+            put(mut out, "sctp.forward_tsn_tsn", number.to_u64())
+            for i in 0..streams.len() / 4 {
+                let stream = std.bytes.load_u16_be(streams, 4 * i)
+                put(mut out, "sctp.forward_tsn_sid", stream.to_u64())
+                let message = std.bytes.load_u16_be(streams, 4 * i + 2)
+                put(mut out, "sctp.forward_tsn_ssn", message.to_u64())
+            }
+        }
+        .Forward { number, streams, .. } => {
+            put(mut out, "sctp.i_forward_tsn_tsn", number.to_u64())
+            for i in 0..streams.len() / 8 {
+                let stream = std.bytes.load_u16_be(streams, 8 * i)
+                put(mut out, "sctp.i_forward_tsn_sid", stream.to_u64())
+                let message = std.bytes.load_u32_be(streams, 8 * i + 4)
+                put(mut out, "sctp.forward_tsn_mid", message.to_u64())
+            }
+        }
+        _ => {}
+    }
+}
+
+fn show_sctp_data(mut out: std.bytes.Bytes, d: centrifuge.SctpData) {
+    put_flag(mut out, "sctp.data_i_bit", d.urgent)
+    put_flag(mut out, "sctp.data_u_bit", d.unordered)
+    put_flag(mut out, "sctp.data_b_bit", d.first)
+    put_flag(mut out, "sctp.data_e_bit", d.last)
+    put(mut out, "sctp.data_tsn_raw", d.number.to_u64())
+    put_hex(mut out, "sctp.data_sid", d.stream.to_u64(), 4)
+    if d.piece is .None { put(mut out, "sctp.data_ssn", d.message.to_u64()) }
+    if d.piece is .Some(n) {
+        put(mut out, "sctp.data_mid", d.message.to_u64())
+        if !d.first { put(mut out, "sctp.data_fsn", n.to_u64()) }
+    }
+    if d.protocol is .Some(p) { put(mut out, "sctp.data_payload_proto_id", p.to_u64()) }
+}
+
+fn show_init(
+    mut out: std.bytes.Bytes, name: str, i: centrifuge.SctpInit
+) fails { centrifuge.Fault } {
+    put_hex(mut out, "sctp.${name}_initiate_tag", i.tag.to_u64(), 8)
+    put(mut out, "sctp.${name}_credit", i.window.to_u64())
+    put(mut out, "sctp.${name}_nr_out_streams", i.sends.to_u64())
+    put(mut out, "sctp.${name}_nr_in_streams", i.takes.to_u64())
+    put(mut out, "sctp.${name}_initial_tsn", i.first.to_u64())
+    show_parameters(mut out, i.parameters)?
+}
+
+fn show_parameters(
+    mut out: std.bytes.Bytes, all: centrifuge.SctpItems
+) fails { centrifuge.Fault } {
+    let p = all
+    while p.next()? is .Some(x) {
+        put_hex(mut out, "sctp.parameter_type", x.kind.to_u64(), 4)
+        put(mut out, "sctp.parameter_length", x.data.len() + 4)
+        if x.kind == 5 { put_ip(mut out, "sctp.parameter_ipv4_address", x.data) }
+        if x.kind == 6 { put_ip(mut out, "sctp.parameter_ipv6_address", x.data) }
+    }
+}

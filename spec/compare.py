@@ -22,17 +22,21 @@ JOIN = "\x1f"
 # Each packet by itself, as the library sees them, and no guesses from ports that were negotiated.
 OPTIONS = """ip.defragment:FALSE ipv6.defragment:FALSE tcp.desegment_tcp_streams:FALSE
 ip.check_checksum:TRUE tcp.check_checksum:TRUE udp.check_checksum:TRUE
-tcp.relative_sequence_numbers:FALSE tcp.analyze_sequence_numbers:FALSE""".split()
+tcp.relative_sequence_numbers:FALSE tcp.analyze_sequence_numbers:FALSE
+sctp.checksum:crc-32c sctp.relative_tsns:FALSE sctp.reassembly:FALSE""".split()
 
 
 def fields():
     names = set()
     for f in (ROOT / "examples/spin/src").glob("*.blood"):
         names |= set(re.findall(r'"((?:frame|eth|vlan|llc|sll|arp|ipv?6?|ah|tcp|udp|dns|icmp|mpls|gre|vxlan'
-                                r'|geneve)'
+                                r'|geneve|igmp|sctp)'
                                 r'\.[a-z0-9_.]+)"', f.read_text()))
     for n in ("icmp", "icmpv6"):
         names |= {f"{n}.type", f"{n}.code", f"{n}.checksum", f"{n}.checksum.status"}
+    for n in ("init", "initack"):
+        names |= {f"sctp.{n}_{x}" for x in ("initiate_tag", "credit", "nr_out_streams",
+                                            "nr_in_streams", "initial_tsn")}
     names |= {"icmpv6.echo.identifier", "icmpv6.echo.sequence_number"}
     return sorted(names)
 
@@ -98,6 +102,9 @@ def explain(name, mine, theirs, protocols, got, stops):
         return "tshark has other names for these fields in 802.1ad tags"
     if name == "dns.qry.name" and "<Name too long>" in theirs:
         return "a name with a pointer that goes forward, which is refused here"
+    if name == "igmp.qqic" and mine == [str(c if c < 128 else (c & 15 | 16) << (c >> 4 & 7) + 3)
+                                        for c in map(int, theirs)]:
+        return "tshark shows the coded byte, and here it is in seconds as in RFC 3376, 4.1.7"
     if name == "ip.opt.type" and any(s.startswith("fault") for s in stops):
         return "a broken option of a kind that tshark doesn't know"
     if name == "ip.opt.type" and [x for x in theirs if x != "0"] == mine:
@@ -155,7 +162,7 @@ def main():
                    if re.search(r"\.p?cap(ng)?$", f.name) and only in f.name)
     names = fields()
     # Answers are only good for the fields that were asked for.
-    work = work / hashlib.sha256(" ".join(names).encode()).hexdigest()[:12]
+    work = work / hashlib.sha256(" ".join(names + OPTIONS).encode()).hexdigest()[:12]
     work.mkdir(exist_ok=True)
     run_tshark(captures, work, files, names)
     exe = work / "spin"

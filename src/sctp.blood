@@ -1,0 +1,276 @@
+/// SCTP (RFC 9260), and the chunks that later documents added. A packet has a short header and
+/// then any number of chunks, which can belong to different streams.
+namespace centrifuge
+
+@derive(Copy)
+pub struct Sctp { priv raw: [u8] }
+
+pub const SCTP_SIZE: u64 = 12
+const CHUNK_SIZE: u64 = 4
+
+/// Takes the whole packet, to go through its chunks.
+pub fn Sctp.of(b: [u8]) -> Sctp fails { Fault } {
+    expect_bytes(b, SCTP_SIZE)?
+    Sctp { raw: b }
+}
+
+pub fn Sctp.source(s: Sctp) -> u16 { std.bytes.load_u16_be(s.raw, 0) }
+pub fn Sctp.target(s: Sctp) -> u16 { std.bytes.load_u16_be(s.raw, 2) }
+/// What the receiver asked for when the association began, to tell its packets from forged ones.
+pub fn Sctp.tag(s: Sctp) -> u32 { std.bytes.load_u32_be(s.raw, 4) }
+/// The CRC-32C, in the byte order in which it is usually written.
+pub fn Sctp.sum(s: Sctp) -> u32 { std.bytes.load_u32_be(s.raw, 8) }
+pub fn Sctp.chunks(s: Sctp) -> SctpChunks { SctpChunks { raw: s.raw } }
+
+/// What the checksum of a whole packet has to be. It is made as if its own place were 0.
+priv fn sctp_sum(b: [u8]) -> u32 {
+    let zero: [u8; 4] = [0; 4]
+    let start = std.hash.crc32c_from(std.hash.crc32c(b[..8]), zero)
+    std.hash.crc32c_from(start, b[SCTP_SIZE..]).swap_bytes()
+}
+
+@derive(Copy)
+pub struct SctpChunks { priv raw: [u8], priv at: u64 = SCTP_SIZE }
+
+/// One chunk. Faults have their place in the whole packet.
+@derive(Copy)
+pub struct SctpChunk {
+    pub kind: u8
+    pub flags: u8
+    /// Where it starts in the packet, and where it ends without its padding.
+    pub at: u64
+    pub end: u64
+    priv raw: [u8]
+}
+
+pub fn SctpChunks.next(mut c: SctpChunks) -> Option<SctpChunk> fails { Fault } {
+    let at = c.at
+    if at >= c.raw.len() { return .None }
+    let end = item_end(c.raw, at, c.raw.len())?
+    c.at = after_padding(end)
+    .Some(SctpChunk { kind: c.raw[at], flags: c.raw[at + 1], at, end, raw: c.raw })
+}
+
+/// Where a chunk, a parameter or a cause ends. All have their length, with this header, in the
+/// third and fourth byte.
+priv fn item_end(b: [u8], at: u64, limit: u64) -> u64 fails { Fault } {
+    if limit - at < CHUNK_SIZE { fail Fault { why: .Short, at: limit } }
+    let length = std.bytes.load_u16_be(b, at + 2).to_u64()
+    if length < CHUNK_SIZE { fail Fault { why: .Value, at: at + 2 } }
+    if length > limit - at { fail Fault { why: .Short, at: limit } }
+    at + length
+}
+
+/// The length doesn't count the padding. The last padding may be missing.
+priv fn after_padding(end: u64) -> u64 { (end + 3) / 4 * 4 }
+
+/// What is in a chunk after its header.
+pub fn SctpChunk.value(c: SctpChunk) -> [u8] { c.raw[c.at + CHUNK_SIZE..c.end] }
+
+/// Parameters, or the causes of an error. Both are a kind, a length, and a value.
+@derive(Copy)
+pub struct SctpItems { priv raw: [u8], priv at: u64, priv end: u64 }
+
+@derive(Copy)
+pub struct SctpItem { pub kind: u16, pub data: [u8] }
+
+pub fn SctpItems.next(mut i: SctpItems) -> Option<SctpItem> fails { Fault } {
+    let at = i.at
+    if at >= i.end { return .None }
+    let end = item_end(i.raw, at, i.end)?
+    i.at = after_padding(end)
+    .Some(SctpItem { kind: std.bytes.load_u16_be(i.raw, at), data: i.raw[at + CHUNK_SIZE..end] })
+}
+
+/// A piece of a message, or a whole one.
+@derive(Copy)
+pub struct SctpData {
+    /// The number of this chunk among all of the association.
+    pub number: u32
+    pub stream: u16
+    /// The number of the message in its stream. It means nothing if the message is unordered.
+    pub message: u32
+    /// Which piece of the message it is. Only the chunks of RFC 8260 count them, and for the others
+    /// `number` has the order.
+    pub piece: Option<u32>
+    /// What the message is, as https://www.iana.org/assignments/sctp-parameters numbers it. The
+    /// chunks of RFC 8260 only say it in the first piece.
+    pub protocol: Option<u32>
+    pub first: bool
+    pub last: bool
+    pub unordered: bool
+    /// The sender wants it acknowledged at once.
+    pub urgent: bool
+    pub data: [u8]
+}
+
+/// The start of an association, or the answer to it.
+@derive(Copy)
+pub struct SctpInit {
+    /// The tag for all packets to who sent this.
+    pub tag: u32
+    pub window: u32
+    /// How many streams it wants to send, and how many it takes.
+    pub sends: u16
+    pub takes: u16
+    /// The number of its first chunk of data.
+    pub first: u32
+    pub parameters: SctpItems
+}
+
+@derive(Copy)
+pub struct SctpSack {
+    /// Every chunk of data up to this number arrived.
+    pub number: u32
+    pub window: u32
+    /// Pairs of 16-bit numbers: the first and last chunk of what came after a gap, counted from
+    /// `number`.
+    pub blocks: [u8]
+    /// 32-bit numbers of chunks that came more than once.
+    pub twice: [u8]
+}
+
+@derive(Copy)
+pub enum SctpBody {
+    Data(SctpData)
+    Init(SctpInit)
+    InitAck(SctpInit)
+    Sack(SctpSack)
+    Heartbeat(SctpItems)
+    HeartbeatAck(SctpItems)
+    /// Ends the association at once. `reflected` says that the tag is that of the other side, as
+    /// the sender has no association.
+    Abort { reflected: bool, causes: SctpItems }
+    Error(SctpItems)
+    /// Wants to end. All data up to this number arrived.
+    Shutdown(u32)
+    ShutdownAck
+    ShutdownComplete { reflected: bool }
+    Cookie([u8])
+    CookieAck
+    /// A router marked the packet with this number, as it had too much to do.
+    Congestion(u32)
+    /// The sender became slower, for this and all marks before.
+    Slower(u32)
+    /// Proves who sent the chunks after it (RFC 4895).
+    Auth { key: u16, method: u16, proof: [u8] }
+    /// Data up to this number won't be sent again (RFC 3758). Each stream has the last message that
+    /// was given up: 2 bytes of stream and 2 of message, or 8 bytes in the `long` form of RFC 8260.
+    Forward { number: u32, long: bool, streams: [u8] }
+    /// Changes the addresses of an association (RFC 5061). The first parameter is an address.
+    Addresses { serial: u32, parameters: SctpItems }
+    AddressesAck { serial: u32, parameters: SctpItems }
+    /// Resets or adds streams (RFC 6525).
+    Streams(SctpItems)
+    Other([u8])
+}
+
+/// Reads what is in a chunk.
+pub fn SctpChunk.read(c: SctpChunk) -> SctpBody fails { Fault } {
+    let b = c.raw
+    let at = c.at + CHUNK_SIZE
+    match c.kind {
+        0 | 64 => .Data(c.read_data()?)
+        1 => .Init(c.read_init()?)
+        2 => .InitAck(c.read_init()?)
+        3 => .Sack(c.read_sack()?)
+        4 => .Heartbeat(c.items(0)?)
+        5 => .HeartbeatAck(c.items(0)?)
+        6 => .Abort { reflected: c.flags & 1 != 0, causes: c.items(0)? }
+        7 => { c.need(4)?; .Shutdown(std.bytes.load_u32_be(b, at)) }
+        8 => .ShutdownAck
+        9 => .Error(c.items(0)?)
+        10 => .Cookie(c.value())
+        11 => .CookieAck
+        12 => { c.need(4)?; .Congestion(std.bytes.load_u32_be(b, at)) }
+        13 => { c.need(4)?; .Slower(std.bytes.load_u32_be(b, at)) }
+        14 => .ShutdownComplete { reflected: c.flags & 1 != 0 }
+        _ => c.read_newer()?
+    }
+}
+
+priv fn SctpChunk.read_newer(c: SctpChunk) -> SctpBody fails { Fault } {
+    let b = c.raw
+    let at = c.at + CHUNK_SIZE
+    match c.kind {
+        15 => {
+            c.need(4)?
+            .Auth {
+                key: std.bytes.load_u16_be(b, at), method: std.bytes.load_u16_be(b, at + 2)
+                proof: b[at + 4..c.end]
+            }
+        }
+        128 | 193 => {
+            let parameters = c.items(4)?
+            let serial = std.bytes.load_u32_be(b, at)
+            if c.kind == 128 { return .AddressesAck { serial, parameters } }
+            .Addresses { serial, parameters }
+        }
+        130 => .Streams(c.items(0)?)
+        192 | 194 => {
+            c.need(4)?
+            let long = c.kind == 194
+            let unit: u64 = if long { 8 } else { 4 }
+            if (c.end - at - 4) % unit != 0 { fail Fault { why: .Value, at: c.at + 2 } }
+            .Forward { number: std.bytes.load_u32_be(b, at), long, streams: b[at + 4..c.end] }
+        }
+        _ => .Other(c.value())
+    }
+}
+
+/// Fails if the value has fewer bytes than its fixed part. The chunk itself is all here.
+priv fn SctpChunk.need(c: SctpChunk, size: u64) fails { Fault } {
+    if c.end - c.at - CHUNK_SIZE < size { fail Fault { why: .Value, at: c.at + 2 } }
+}
+
+/// The parameters or causes after a fixed part.
+priv fn SctpChunk.items(c: SctpChunk, fixed: u64) -> SctpItems fails { Fault } {
+    c.need(fixed)?
+    SctpItems { raw: c.raw, at: c.at + CHUNK_SIZE + fixed, end: c.end }
+}
+
+priv fn SctpChunk.read_data(c: SctpChunk) -> SctpData fails { Fault } {
+    let long = c.kind == 64
+    let fixed: u64 = if long { 16 } else { 12 }
+    c.need(fixed)?
+    let b = c.raw
+    let at = c.at + CHUNK_SIZE
+    let first = c.flags & 2 != 0
+    let last = std.bytes.load_u32_be(b, at + fixed - 4)
+    SctpData {
+        number: std.bytes.load_u32_be(b, at), stream: std.bytes.load_u16_be(b, at + 4)
+        message: if long { std.bytes.load_u32_be(b, at + 8) } else {
+            std.bytes.load_u16_be(b, at + 6).to_u32()
+        }
+        // One field is the protocol in the first piece, and the number in all others.
+        piece: if !long { .None } else if first { .Some(0) } else { .Some(last) }
+        protocol: if long && !first { .None } else { .Some(last) }
+        first, last: c.flags & 1 != 0, unordered: c.flags & 4 != 0, urgent: c.flags & 8 != 0
+        data: b[at + fixed..c.end]
+    }
+}
+
+priv fn SctpChunk.read_init(c: SctpChunk) -> SctpInit fails { Fault } {
+    let parameters = c.items(16)?
+    let b = c.raw
+    let at = c.at + CHUNK_SIZE
+    SctpInit {
+        tag: std.bytes.load_u32_be(b, at), window: std.bytes.load_u32_be(b, at + 4)
+        sends: std.bytes.load_u16_be(b, at + 8), takes: std.bytes.load_u16_be(b, at + 10)
+        first: std.bytes.load_u32_be(b, at + 12), parameters
+    }
+}
+
+priv fn SctpChunk.read_sack(c: SctpChunk) -> SctpSack fails { Fault } {
+    c.need(12)?
+    let b = c.raw
+    let at = c.at + CHUNK_SIZE
+    let blocks = 4 * std.bytes.load_u16_be(b, at + 8).to_u64()
+    let twice = 4 * std.bytes.load_u16_be(b, at + 10).to_u64()
+    c.need(12 + blocks + twice)?
+    let middle = at + 12 + blocks
+    SctpSack {
+        number: std.bytes.load_u32_be(b, at), window: std.bytes.load_u32_be(b, at + 4)
+        blocks: b[at + 12..middle], twice: b[middle..middle + twice]
+    }
+}

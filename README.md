@@ -58,24 +58,28 @@ if streams.add(frame, tube) is .Turn(t) {
 | Link | Ethernet, VLAN and QinQ, LLC and SNAP, Linux cooked v1 and v2, BSD loopback, ARP |
 | Network | IPv4 with options, IPv6 with hop-by-hop, destination, routing, fragment and authentication headers, jumbo payloads |
 | Tunnels | MPLS, also in IP and UDP, GRE with all its options, NVGRE and the GRE of PPTP, VXLAN with group policy, Geneve with options, IP in IP |
-| Transport | TCP with options, UDP, ICMP and ICMPv6 (the common header, and the packets they quote) |
+| Groups | IGMP 1, 2 and 3, with sources and records |
+| Transport | TCP with options, UDP, ICMP and ICMPv6 (the common header, and the packets they quote), SCTP with its chunks, parameters and causes, also in UDP |
 | Application | DNS, mDNS and LLMNR: 27 record types, EDNS, DNSSEC, SVCB and HTTPS |
 | Put together | IPv4 and IPv6 fragments, TCP streams |
-| Checksums | IP, TCP, UDP, ICMP, GRE, also those a network card was still to finish |
+| Checksums | IP, TCP, UDP, SCTP, ICMP, IGMP, GRE, also those a network card was still to finish |
 
-Not yet: IGMP, SCTP, QUIC, TLS, HTTP, DHCP, NTP, PPP, ERSPAN, NSH, and the bodies of most ICMP messages.
+Not yet: QUIC, TLS, HTTP, DHCP, NTP, PPP, ERSPAN, NSH, the bodies of most ICMP messages,
+and putting SCTP messages back together that were sent in pieces.
 What an MPLS label stands for isn't in the packet: IP is found by its version, and anything else, like
-Ethernet over MPLS, is given as data. `spin` only reads DNS over TCP if a segment starts with a message and holds all of it.
+Ethernet over MPLS, is given as data. `spin` only reads DNS over TCP if a segment starts with a
+message and holds all of it.
 
 ## How it was checked
 
 | | |
 |---|---|
-| Against Wireshark | `spec/compare.py` compares 140 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,531 frames are the same in every field. In 801 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 44 the two differ on purpose, and the script gives the reason. |
-| Damaged input | 2.4 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. |
+| Against Wireshark | `spec/compare.py` compares 187 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,529 frames are the same in every field. In 803 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 44 the two differ on purpose, and the script gives the reason. |
+| Made-up packets | The public captures have few IGMP and SCTP packets, so `spec/made_up.py`, which shares no code with the library, writes 10,000 with every kind of message. Of 688,000 values in two such sets, all agree with tshark. It shows one field as the coded byte, which is seconds here. |
+| Damaged input | 4.8 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. |
 | Real connections | `spec/real_traffic.py` lets 48 streams and 40 large datagrams of the Linux kernel cross a link that loses 3% of packets, repeats 2% and reorders them. In 6 runs of 8 to 10 MB, every byte was the one that the receiving program got. With about 75 frames taken out of each capture, exactly the missing bytes were reported as holes. |
 | Made-up connections | 1,000 seeds of a simulated network for streams and for fragments each, with loss, repeats, other segment boundaries, and sequence numbers that pass zero. |
-| The tests themselves | `spec/mistakes.py` plants 73 mistakes, one at a time. All are caught. |
+| The tests themselves | `spec/mistakes.py` plants 93 mistakes, one at a time. All are caught. |
 | Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 17 ns a frame, 48 ns with all checksums, and 77 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 18 to 19 ns for its layers. |
 
 tshark can't read 14 of the files at all, so those weren't compared.

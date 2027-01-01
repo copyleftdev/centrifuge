@@ -1,0 +1,123 @@
+/// IGMP, with which IPv4 hosts tell routers which groups they listen to: versions 1 (RFC 1112),
+/// 2 (RFC 2236) and 3 (RFC 3376).
+namespace centrifuge
+
+@derive(Copy)
+pub struct Igmp { priv raw: [u8] }
+
+pub const IGMP_SIZE: u64 = 8
+const IGMP_QUERY: u8 = 0x11
+const IGMP_REPORT3: u8 = 0x22
+/// From this size on, a query is one of version 3.
+const IGMP_QUERY3_SIZE: u64 = 12
+
+/// Takes the whole message, as its length says which version of a query it is.
+pub fn Igmp.of(b: [u8]) -> Igmp fails { Fault } {
+    expect_bytes(b, IGMP_SIZE)?
+    // Receivers have to ignore queries of a length in between.
+    if b[0] == IGMP_QUERY && b.len() > IGMP_SIZE { expect_bytes(b, IGMP_QUERY3_SIZE)? }
+    Igmp { raw: b }
+}
+
+/// 0x11 asks. 0x12, 0x16 and 0x22 report a group in version 1, 2 and 3, and 0x17 leaves one.
+pub fn Igmp.kind(i: Igmp) -> u8 { i.raw[0] }
+pub fn Igmp.sum(i: Igmp) -> u16 { std.bytes.load_u16_be(i.raw, 2) }
+
+/// Nothing for kinds that belong to another protocol, like the tracing of routes.
+pub fn Igmp.version(i: Igmp) -> Option<u8> {
+    match i.raw[0] {
+        IGMP_QUERY if i.raw.len() >= IGMP_QUERY3_SIZE => .Some(3)
+        // The first version has no time to answer in, and leaves it 0.
+        IGMP_QUERY => .Some(if i.raw[1] == 0 { 1 } else { 2 })
+        0x12 => .Some(1)
+        0x16 | 0x17 => .Some(2)
+        IGMP_REPORT3 => .Some(3)
+        _ => .None
+    }
+}
+
+/// The group that it is about. It is 0.0.0.0 in a query about all of them. Reports of version 3
+/// have their groups in `records`.
+pub fn Igmp.group(i: Igmp) -> Option<[u8]> {
+    if i.raw[0] == IGMP_REPORT3 { .None } else { .Some(i.raw[4..8]) }
+}
+
+/// The byte with the longest time to answer a query, as it is.
+pub fn Igmp.code(i: Igmp) -> u8 { i.raw[1] }
+
+/// The longest time to answer a query, in tenths of a second.
+pub fn Igmp.wait(i: Igmp) -> Option<u64> {
+    if i.raw[0] != IGMP_QUERY { return .None }
+    let .Some(version) = i.version() else { return .None }
+    match version {
+        1 => .Some(100)
+        2 => .Some(i.raw[1].to_u64())
+        _ => .Some(long_number(i.raw[1]))
+    }
+}
+
+/// From 128 on, a byte is 3 bits of exponent and 4 of a number, to reach further.
+priv fn long_number(x: u8) -> u64 {
+    if x < 128 { return x.to_u64() }
+    ((x & 15) | 16).to_u64() << (((x >> 4) & 7) + 3).to_u64()
+}
+
+/// What only queries of version 3 have.
+@derive(Copy)
+pub struct IgmpQuery {
+    /// Other routers are not to restart their timers.
+    pub quiet: bool
+    /// How many lost packets the querier expects. 0 if it is more than 7.
+    pub robustness: u8
+    /// Seconds between queries.
+    pub interval: u64
+    /// Addresses of 4 bytes each. The query is only about what they send.
+    pub sources: [u8]
+}
+
+pub fn Igmp.query(i: Igmp) -> Option<IgmpQuery> fails { Fault } {
+    if i.raw[0] != IGMP_QUERY || i.raw.len() < IGMP_QUERY3_SIZE { return .None }
+    let end = IGMP_QUERY3_SIZE + 4 * std.bytes.load_u16_be(i.raw, 10).to_u64()
+    expect_bytes(i.raw, end)?
+    .Some(IgmpQuery {
+        quiet: i.raw[8] & 8 != 0, robustness: i.raw[8] & 7, interval: long_number(i.raw[9])
+        sources: i.raw[IGMP_QUERY3_SIZE..end]
+    })
+}
+
+/// The groups in a report of version 3.
+pub fn Igmp.records(i: Igmp) -> IgmpRecords {
+    let left: u16 = if i.raw[0] == IGMP_REPORT3 { std.bytes.load_u16_be(i.raw, 6) } else { 0 }
+    IgmpRecords { raw: i.raw, left }
+}
+
+@derive(Copy)
+pub struct IgmpRecords { priv raw: [u8], priv at: u64 = IGMP_SIZE, priv left: u16 }
+
+@derive(Copy)
+pub struct IgmpRecord {
+    /// 1 and 2 are the state: only these sources, or all but them. 3 and 4 change to one of these.
+    /// 5 and 6 allow more sources, or block some.
+    pub kind: u8
+    pub group: [u8]
+    /// Addresses of 4 bytes each.
+    pub sources: [u8]
+    /// No use of this is known.
+    pub extra: [u8]
+}
+
+pub fn IgmpRecords.next(mut r: IgmpRecords) -> Option<IgmpRecord> fails { Fault } {
+    if r.left == 0 { return .None }
+    let at = r.at
+    expect_bytes(r.raw, at + 8)?
+    let sources = at + 8
+    let extra = sources + 4 * std.bytes.load_u16_be(r.raw, at + 2).to_u64()
+    let end = extra + 4 * r.raw[at + 1].to_u64()
+    expect_bytes(r.raw, end)?
+    r.at = end
+    r.left -= 1
+    .Some(IgmpRecord {
+        kind: r.raw[at], group: r.raw[at + 4..sources], sources: r.raw[sources..extra]
+        extra: r.raw[extra..end]
+    })
+}

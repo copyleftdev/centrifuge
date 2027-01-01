@@ -1,0 +1,187 @@
+/// Tests of IGMP and SCTP with messages made by hand.
+namespace centrifuge.message_tests
+
+fn ipv4(protocol: u8, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0x45, 0, 0, 0, 0, 9, 0, 0, 64, protocol, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    b.put_u16_be(2, (20 + data.len()).to_u16())
+    b.push_bytes(data)
+    b
+}
+
+fn spun(b: [u8], wire: u64) -> centrifuge.Tube {
+    let t = centrifuge.Tube.new()
+    centrifuge.spin(b, wire, .Raw, mut t)
+    t
+}
+
+test "IGMP: the version is in the kind, the time, and the length" {
+    let of = [
+        ([0x11u8, 0, 0, 0, 0, 0, 0, 0], 1u8, 100u64), ([0x11, 200, 0, 0, 0, 0, 0, 0], 2, 200)
+    ]
+    for (b, version, wait) in of {
+        let g = centrifuge.Igmp.of(b)?
+        assert g.version() == .Some(version) && g.wait() == .Some(wait)
+        assert g.query()? is .None
+    }
+    for (kind, version) in [(0x12u8, 1u8), (0x16, 2), (0x17, 2), (0x22, 3)] {
+        let g = centrifuge.Igmp.of([kind, 9, 0, 0, 224, 0, 0, 5])?
+        assert g.version() == .Some(version) && g.wait() is .None
+        assert g.group().is_none() == (kind == 0x22)
+    }
+    let g = centrifuge.Igmp.of([
+        0x11, 0x9a, 0, 0, 224, 0, 0, 5, 0x0a, 0xff, 0, 1, 10, 0, 0, 7, 0xee
+    ])?
+    // (16 + 10) shifted by 1 + 3, and (16 + 15) by 7 + 3.
+    assert g.version() == .Some(3) && g.wait() == .Some(416)
+    let .Some(q) = g.query()? else { assert false; return }
+    assert q.quiet && q.robustness == 2 && q.interval == 31_744
+    assert q.sources.eq([10, 0, 0, 7])
+    assert (try centrifuge.Igmp.of([0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0])) is .Err(_)
+    let few = centrifuge.Igmp.of([0x11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0, 0])?
+    assert (try few.query()) is .Err(f) && f.why is .Short
+}
+
+test "IGMP: a report has as many records as it says" {
+    let b: [u8] = [
+        0x22, 0, 0, 0, 0, 0, 0, 2, 4, 1, 0, 1, 239, 0, 0, 1, 10, 0, 0, 7, 1, 2, 3, 4
+        3, 0, 0, 0, 239, 0, 0, 2, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee
+    ]
+    let all = centrifuge.Igmp.of(b)?.records()
+    let .Some(x) = all.next()? else { assert false; return }
+    assert x.kind == 4 && x.group.eq([239, 0, 0, 1]) && x.sources.eq([10, 0, 0, 7])
+    assert x.extra.eq([1, 2, 3, 4])
+    let .Some(y) = all.next()? else { assert false; return }
+    assert y.kind == 3 && y.group.eq([239, 0, 0, 2]) && y.sources.len() == 0
+    assert all.next()? is .None
+    let short = centrifuge.Igmp.of(b[..30])?.records()
+    assert short.next()? is .Some(_)
+    assert (try short.next()) is .Err(f) && f.why is .Short
+}
+
+test "IGMP in a frame: checksums, other protocols, and queries that were cut" {
+    let b = ipv4(2, [0x16, 0, 0xf9, 0xfa, 239, 0, 0, 5])
+    let sum = centrifuge.checksum([0x16, 0, 0, 0, 239, 0, 0, 5])
+    b.put_u16_be(22, sum)
+    let t = spun(b, b.len())
+    assert t.len() == 2 && t.stop() is .End && t.check(b, 1) is .Good
+    b[27] ^= 1
+    assert t.check(b, 1) is .Bad
+    assert spun(ipv4(2, [0x1f, 0, 0, 0, 0, 0, 0, 0]), 28).stop() == .Unknown(0x1f)
+    let q = ipv4(2, [0x11, 9, 0, 0, 239, 0, 0, 5, 0, 0, 0, 0])
+    assert spun(q, 32).len() == 2
+    assert spun(q[..28], 32).stop() is .Cut
+}
+
+test "SCTP: the checksum is right for a packet of another program" {
+    // The fourth packet of forces2.pcap from the tcpdump project.
+    let b: Vec<u8> = [
+        0x45, 2, 0, 0x24, 0, 0, 0x40, 0, 0x40, 0x84, 0xb5, 0xe6, 0xc0, 0xa8, 1, 0x8f
+        0xc0, 0xa8, 1, 0x8e, 0x1a, 0x30, 0x84, 0xc1, 0x94, 0xd0, 0x21, 0x98
+        0x25, 0xb1, 0x6a, 0x4b, 11, 0, 0, 4
+    ]
+    let t = spun(b, b.len())
+    assert t.len() == 2 && t.stop() is .Data && t.check(b, 1) is .Good
+    b[35] ^= 1
+    assert t.check(b, 1) is .Bad
+    for i in 28..32 { b[i] = 0 }
+    assert t.check(b, 1) is .Absent
+    assert spun(ipv4(132, [0, 7, 0, 8, 0, 0, 0, 9, 0, 0, 0, 0]), 32).stop() is .End
+}
+
+fn sctp(chunks: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0, 7, 0, 8, 0, 0, 0, 9, 0, 0, 0, 0]
+    b.push_bytes(chunks)
+    b
+}
+
+test "SCTP: chunks are padded, and the last may not be" {
+    let b = sctp([10, 0, 0, 5, 77, 0, 0, 0, 11, 0, 0, 4, 10, 3, 0, 6, 1, 2])
+    let s = centrifuge.Sctp.of(b)?
+    assert s.source() == 7 && s.target() == 8 && s.tag() == 9
+    let all = s.chunks()
+    let .Some(x) = all.next()? else { assert false; return }
+    assert x.kind == 10 && x.at == 12 && x.end == 17 && x.value().eq([77])
+    let .Some(y) = all.next()? else { assert false; return }
+    assert y.kind == 11 && y.at == 20
+    let .Some(z) = all.next()? else { assert false; return }
+    assert z.flags == 3 && z.value().eq([1, 2])
+    assert all.next()? is .None
+    for (chunk, why, at) in [
+        ([11u8, 0, 0, 3], centrifuge.Why.Value, 14u64), ([11, 0, 0, 5], .Short, 16)
+    ] {
+        let wrong = sctp(chunk)
+        let c = centrifuge.Sctp.of(wrong)?.chunks()
+        assert (try c.next()) is .Err(f) && f.why == why && f.at == at
+    }
+}
+
+/// The next chunk, read.
+fn body(mut all: centrifuge.SctpChunks) -> centrifuge.SctpBody fails { centrifuge.Fault } {
+    let .Some(c) = all.next()? else { fail centrifuge.Fault { why: .Value, at: 0 } }
+    c.read()?
+}
+
+fn chunks(b: [u8]) -> centrifuge.SctpChunks fails { centrifuge.Fault } {
+    centrifuge.Sctp.of(b)?.chunks()
+}
+
+test "SCTP: data, whole and in pieces" {
+    let b = sctp([0, 0x0a, 0, 18, 0, 0, 0, 5, 0, 1, 0, 2, 0, 0, 0, 3, 'h', 'i'])
+    let c1 = chunks(b)?
+    let .Data(d) = body(mut c1)? else { assert false; return }
+    assert d.number == 5 && d.stream == 1 && d.message == 2 && d.protocol == .Some(3)
+    assert d.first && !d.last && !d.unordered && d.urgent && d.piece is .None
+    assert d.data.eq(b"hi")
+    for (flags, piece, protocol) in [(2u8, 0u32, Option.Some(9u32)), (5, 9, .None)] {
+        let long = sctp([
+            64, flags, 0, 21, 0, 0, 0, 5, 0, 1, 0, 0, 0, 0, 0, 8, 0, 0, 0, 9, 'x'
+        ])
+        let c2 = chunks(long)?
+        let .Data(e) = body(mut c2)? else { assert false; return }
+        assert e.message == 8 && e.piece == .Some(piece) && e.protocol == protocol
+        assert e.unordered == (flags == 5) && e.last == (flags == 5) && e.data.eq(b"x")
+    }
+    let c3 = chunks(sctp([0, 3, 0, 8, 0, 0, 0, 5]))?
+    assert (try body(mut c3)) is .Err(f) && f.at == 14
+}
+
+test "SCTP: the start, with parameters that end with their chunk" {
+    let b = sctp([
+        1, 0, 0, 30, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 4, 0, 0, 0, 5
+        0x80, 0, 0, 4, 0, 7, 0, 6, 1, 2, 0, 0, 11, 0, 0, 4
+    ])
+    let c4 = chunks(b)?
+    let .Init(i) = body(mut c4)? else { assert false; return }
+    assert i.tag == 1 && i.window == 2 && i.sends == 3 && i.takes == 4 && i.first == 5
+    let all = i.parameters
+    let .Some(x) = all.next()? else { assert false; return }
+    assert x.kind == 0x8000 && x.data.len() == 0
+    let .Some(y) = all.next()? else { assert false; return }
+    assert y.kind == 7 && y.data.eq([1, 2])
+    assert all.next()? is .None
+    // A parameter that is longer than the chunk, though the packet goes on.
+    let long = sctp([4, 0, 0, 8, 0, 1, 0, 8, 1, 2, 3, 4])
+    let c5 = chunks(long)?
+    let .Heartbeat(p) = body(mut c5)? else { assert false; return }
+    assert (try p.next()) is .Err(_)
+}
+
+test "SCTP: what arrived, and what was given up" {
+    let b = sctp([
+        3, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 0, 1, 0, 3, 0, 4, 0, 0, 0, 9
+    ])
+    let c6 = chunks(b)?
+    let .Sack(s) = body(mut c6)? else { assert false; return }
+    assert s.number == 1 && s.window == 2 && s.blocks.eq([0, 3, 0, 4])
+    assert s.twice.eq([0, 0, 0, 9])
+    b[27] = 2
+    let c7 = chunks(b)?
+    assert (try body(mut c7)) is .Err(_)
+    let given = sctp([192, 0, 0, 12, 0, 0, 0, 7, 0, 1, 0, 2])
+    let c8 = chunks(given)?
+    let .Forward { number: 7, long: false, streams } = body(mut c8)? else { assert false; return }
+    assert streams.eq([0, 1, 0, 2])
+    given[12] = 194
+    let c9 = chunks(given)?
+    assert (try body(mut c9)) is .Err(_)
+}

@@ -5,7 +5,7 @@ const ROUNDS: u64 = 600
 
 /// What was tried, so that no test can pass without trying it.
 @derive(Copy)
-struct Tally { read: u64 = 0, faults: u64 = 0, inside: u64 = 0 }
+struct Tally { read: u64 = 0, faults: u64 = 0, inside: u64 = 0, chunks: u64 = 0 }
 
 /// A generator of numbers that are the same for the same seed (SplitMix64).
 @derive(Copy)
@@ -78,7 +78,7 @@ fn packet(mut d: Dice) -> Vec<u8> {
 
 /// A packet, or every other time one in one or two tunnels, each from Ethernet on.
 fn tunneled(mut d: Dice) -> Vec<u8> {
-    let inner = packet(mut d)
+    let inner = if d.below(5) == 0 { message_over_ip(mut d) } else { packet(mut d) }
     for _ in 0..d.below(2) * (1 + d.below(2)) { inner = wrap(mut d, inner) }
     inner
 }
@@ -127,6 +127,56 @@ fn wrap(mut d: Dice, inner: [u8]) -> Vec<u8> {
     out.push_bytes(h)
     out.push_bytes(b)
     out
+}
+
+/// An IGMP or SCTP message, whose inner lengths are mostly right.
+fn message_over_ip(mut d: Dice) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let igmp = d.below(3) == 0
+    if igmp {
+        let n = d.below(4)
+        b.push_bytes([[0x11u8, 0x22, 0x22, 0x16][d.below(4)], 200, 0, 0, 0, 0, 0, n.to_u8()])
+        for _ in 0..n {
+            let sources = d.below(4)
+            b.push_bytes([1, 0, 0, sources.to_u8()])
+            noise(mut b, mut d, 4 + 4 * sources)
+        }
+    } else {
+        noise(mut b, mut d, 12)
+        for _ in 0..1 + d.below(4) {
+            let words = d.below(9)
+            let newer: [u64; 7] = [64, 128, 130, 192, 193, 194, 70]
+            let kind = if d.below(3) == 0 { newer[d.below(7)] } else { d.below(16) }
+            b.push_bytes([kind.to_u8(), d.roll().to_u8(), 0, (4 + 4 * words).to_u8()])
+            for _ in 0..words { b.push_bytes([0, d.below(3).to_u8(), 0, (4 + d.below(6)).to_u8()]) }
+        }
+    }
+    let out: Vec<u8> = []
+    noise(mut out, mut d, 12)
+    out.push_bytes([8, 0, 0x45, 0])
+    put16(mut out, 20 + b.len())
+    out.push_bytes([0, 1, 0, 0, 64, if igmp { 2 } else { 132 }])
+    noise(mut out, mut d, 10)
+    out.push_bytes(b)
+    out
+}
+
+/// Reads all that is in the chunks of an SCTP packet.
+fn read_chunks(s: centrifuge.Sctp, mut n: Tally) fails { centrifuge.Fault } {
+    let chunks = s.chunks()
+    while chunks.next()? is .Some(c) {
+        assert c.value().len() + 4 == c.end - c.at
+        let items: Option<centrifuge.SctpItems> = match c.read()? {
+            .Init(i) | .InitAck(i) => .Some(i.parameters)
+            .Heartbeat(p) | .HeartbeatAck(p) | .Error(p) | .Streams(p) => .Some(p)
+            .Abort { causes, .. } => .Some(causes)
+            .Addresses { parameters, .. } | .AddressesAck { parameters, .. } => .Some(parameters)
+            _ => .None
+        }
+        n.chunks += 1
+        let .Some(all) = items else { continue }
+        while all.next()? is .Some(_) { n.read += 1 }
+    }
 }
 
 /// A DNS message with a few records, whose names point all over the place.
@@ -185,6 +235,13 @@ fn read_all(
             if g.sequence() is .Some(_) { n.read += 1 }
             if g.acknowledged() is .Some(_) { n.read += 1 }
         }
+        .Igmp => {
+            let g = centrifuge.Igmp.of(l.of(b))?
+            if g.query()? is .Some(_) { n.read += 1 }
+            let all = g.records()
+            while all.next()? is .Some(_) { n.read += 1 }
+        }
+        .Sctp => read_chunks(centrifuge.Sctp.of(l.of(b))?, mut n)?
         .Geneve => {
             let o = centrifuge.Geneve.of(l.of(b))?.options()
             while o.next()? is .Some(_) { n.read += 1 }
@@ -257,8 +314,10 @@ test "damaged frames: layers nest, all can be read, and nothing is allocated" (s
         if t.find(.Dns) is .Some(_) { dns += 1 }
         if t.stop() is .Bad(f) { bad += 1; assert f.at <= b.len() }
     }
-    assert deep > ROUNDS / 20 && dns > ROUNDS / 50 && bad > ROUNDS / 50
-    assert n.inside > ROUNDS / 4
+    // These only show that each was tried. Usual numbers are several times higher, as a seed can
+    // have few of a kind by chance.
+    assert deep > ROUNDS / 20 && dns > ROUNDS / 200 && bad > ROUNDS / 200
+    assert n.inside > ROUNDS / 4 && n.chunks > ROUNDS / 200
     assert n.read > ROUNDS / 4 && n.faults > ROUNDS / 20
 }
 

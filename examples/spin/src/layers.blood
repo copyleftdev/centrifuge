@@ -31,6 +31,8 @@ fn show_layer(
         .Mpls | .Gre | .Vxlan | .Geneve => {
             show_tunnel(mut out, l.kind, b, tube.check(frame, i))?
         }
+        .Igmp => show_igmp(mut out, centrifuge.Igmp.of(b)?, tube.check(frame, i))?
+        .Sctp => show_sctp(mut out, centrifuge.Sctp.of(b)?, tube.check(frame, i))?
         .Dns => show_dns(mut out, centrifuge.Dns.of(b)?)?
     }
 }

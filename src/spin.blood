@@ -29,6 +29,8 @@ pub enum Kind {
     Gre
     Vxlan
     Geneve
+    Igmp
+    Sctp
 }
 
 /// Where a layer is in the frame: its header from `at`, and what it carries from `body` to `end`.
@@ -214,6 +216,12 @@ priv fn step(frame: [u8], mut l: Layer) -> Next fails { Fault } {
             l = copy
             next
         }
+        .Igmp | .Sctp => {
+            let copy = l
+            let next = step_rare(b, mut copy)?
+            l = copy
+            next
+        }
         .Dns => { let d = Dns.of(b)?; l.body += d.fixed_size(); halt(.End) }
     }
 }
@@ -300,6 +308,7 @@ priv fn by_protocol(number: u8) -> Next {
     match number {
         0 => go(.HopByHop)
         1 => go(.Icmp)
+        2 => go(.Igmp)
         4 => go(.Ipv4)
         6 => go(.Tcp)
         17 => go(.Udp)
@@ -311,6 +320,7 @@ priv fn by_protocol(number: u8) -> Next {
         58 => go(.Icmpv6)
         59 => halt(.End)
         60 => go(.Destination)
+        132 => go(.Sctp)
         137 => go(.Mpls)
         _ => unknown(number.to_u32())
     }
@@ -407,6 +417,7 @@ priv fn by_port(target: u16) -> Next {
         4789 | 8472 => go(.Vxlan)
         6081 => go(.Geneve)
         6635 => go(.Mpls)
+        9899 => go(.Sctp)
         _ => halt(.Data)
     }
 }
@@ -432,6 +443,20 @@ priv fn step_tunnel(b: [u8], mut l: Layer) -> Next fails { Fault } {
     let stack = l.kind is .Mpls && next.kind is .Mpls
     if l.body == l.end && !l.cut && !stack { return halt(.End) }
     next
+}
+
+@inline(never)
+priv fn step_rare(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    if l.kind is .Igmp {
+        // A query that was cut could pass for one of an older version.
+        if l.cut { expect_bytes(b, IGMP_QUERY3_SIZE)? }
+        let g = Igmp.of(b)?
+        l.body += IGMP_SIZE
+        return if g.version() is .None { unknown(g.kind().to_u32()) } else { halt(.End) }
+    }
+    let _ = Sctp.of(b)?
+    l.body += SCTP_SIZE
+    halt(if l.body == l.end && !l.cut { .End } else { .Data })
 }
 
 /// What is below an MPLS stack is only known to those who agreed on the label. Two labels say it,

@@ -1,4 +1,4 @@
-/// Whether the checksums over a whole TCP, UDP, ICMP or GRE message are right.
+/// Whether the checksums over a whole TCP, UDP, SCTP, ICMP, IGMP or GRE message are right.
 namespace centrifuge
 
 @derive(Copy, Eq, std.Show)
@@ -8,7 +8,8 @@ pub enum Check {
     /// It only covers the addresses and the length, because the sender's network card was still to
     /// add the rest. Captures on the sending machine are full of these.
     Started
-    /// The sender left it out, as UDP over IPv4 may.
+    /// The sender left it out, as UDP over IPv4 may. SCTP may too if a layer inside has a better
+    /// one (RFC 9653). It also is 0 if the sender's network card was still to make it.
     Absent
     /// It can't be known from this frame, as part of the message isn't in it.
     Unknown
@@ -26,7 +27,12 @@ pub fn Tube.check(t: Tube, frame: [u8], i: u64) -> Check requires i < t.len() {
     }
     if l.cut || i == 0 { return .Unknown }
     match l.kind {
-        .Icmp | .Gre => good(checksum(b) == 0)
+        .Icmp | .Igmp | .Gre => good(checksum(b) == 0)
+        .Sctp => {
+            let sum = std.bytes.load_u32_be(b, 8)
+            if sum == sctp_sum(b) { return .Good }
+            if sum == 0 { .Absent } else { .Bad }
+        }
         .Icmpv6 => t.with_pseudo(frame, i, 58)
         .Tcp => t.with_pseudo(frame, i, 6)
         .Udp => t.with_pseudo(frame, i, 17)
