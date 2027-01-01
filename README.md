@@ -25,15 +25,19 @@ tube.stop()                                            // why there are no more 
 let fragments = centrifuge.Fragments.new(.{})
 let streams = centrifuge.Streams.new(.{}, key)         // 16 secret random bytes
 
-match fragments.add(frame, tube, time) {
-    .Packet => fragments.spin(mut tube)                // now go on with `fragments.packet()`
-    _ => {}
+// In a loop over the frames, after `spin`:
+let packet = match fragments.add(frame, tube, time) {
+    .Unbroken => frame[..]
+    .Packet => { fragments.spin(mut tube); fragments.packet() }  // now `tube` is about this one
+    _ => continue                                      // a piece of a packet, or refused
 }
-if streams.add(frame, tube) is .Turn(t) {
+if streams.add(packet, tube) is .Turn(t) {
     let bytes = streams.ready(t.flow, t.side)          // in order, each byte once
     streams.consume(t.flow, t.side, bytes.len())
 }
 ```
+
+`tube` only fits the bytes that it was made from. With others, these functions trap.
 
 `examples/follow` is a whole program that does this.
 
