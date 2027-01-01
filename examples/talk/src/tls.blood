@@ -1,0 +1,131 @@
+/// What the two ends of a TLS connection say before it is encrypted.
+namespace centrifuge_talk
+
+fn State.tls(
+    mut s: State, flow: u64, side: u64, b: [u8]
+) -> bool fails { centrifuge.Fault } {
+    let .Some(x) = s.talks[flow].tls[side].next(b)? else { return false }
+    if x.used > 0 {
+        let version = std.bytes.load_u16_be(b, 1).to_u64()
+        s.say(flow, side, "tls.record.content_type", "${b[0]}")
+        s.say(flow, side, "tls.record.version", hex_number(version, 4))
+        s.say(flow, side, "tls.record.length", "${x.used - 5}")
+    }
+    match x.part {
+        .Message(kind) => {
+            let m = s.talks[flow].tls[side].message().to_vec()
+            s.say(flow, side, "tls.handshake.type", "$kind")
+            s.say(flow, side, "tls.handshake.length", "${m.len()}")
+            match kind {
+                1 => s.client(flow, side, m)?
+                2 => s.server(flow, side, m)?
+                11 => {
+                    let all = centrifuge.TlsCertificates.of(m)?
+                    while all.next()? is .Some(c) {
+                        s.say(flow, side, "tls.handshake.certificate", hex(c))
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Alert { fatal, code } => {
+            s.say(flow, side, "tls.alert_message.level", if fatal { "2" } else { "1" })
+            s.say(flow, side, "tls.alert_message.desc", "$code")
+        }
+        _ => {}
+    }
+    s.streams.consume(flow, side, x.used)
+    true
+}
+
+fn State.client(
+    mut s: State, flow: u64, side: u64, m: [u8]
+) fails { centrifuge.Fault } {
+    let h = centrifuge.TlsClientHello.of(m)?
+    s.say(flow, side, "tls.handshake.version", hex_number(h.version.to_u64(), 4))
+    s.say(flow, side, "tls.handshake.random", hex(h.random))
+    s.say(flow, side, "tls.handshake.session_id", hex(h.session))
+    s.numbers(flow, side, "tls.handshake.ciphersuite", h.ciphers)
+    for c in h.compressions { s.say(flow, side, "tls.handshake.comp_method", "$c") }
+    if h.server()? is .Some(name) { s.say(flow, side, "server", text(name)) }
+    s.extensions(flow, side, h.extensions)?
+}
+
+fn State.server(
+    mut s: State, flow: u64, side: u64, m: [u8]
+) fails { centrifuge.Fault } {
+    let h = centrifuge.TlsServerHello.of(m)?
+    s.say(flow, side, "tls.handshake.version", hex_number(h.version.to_u64(), 4))
+    s.say(flow, side, "tls.handshake.random", hex(h.random))
+    s.say(flow, side, "tls.handshake.session_id", hex(h.session))
+    s.say(flow, side, "tls.handshake.ciphersuite", hex_number(h.cipher.to_u64(), 4))
+    s.say(flow, side, "tls.handshake.comp_method", "${h.compression}")
+    s.say(flow, side, "chosen", hex_number(h.chosen()?.to_u64(), 4))
+    if h.retry() { s.say(flow, side, "retry", "") }
+    s.extensions(flow, side, h.extensions)?
+}
+
+fn State.extensions(
+    mut s: State, flow: u64, side: u64, x: centrifuge.TlsExtensions
+) fails { centrifuge.Fault } {
+    let all = x
+    while all.next()? is .Some(e) {
+        s.say(flow, side, "tls.handshake.extension.type", "${e.kind}")
+        s.say(flow, side, "tls.handshake.extension.len", "${e.data.len()}")
+        let group = "tls.handshake.extensions_key_share_group"
+        let key = "tls.handshake.extensions_key_share_key_exchange"
+        match e.read()? {
+            .Server(n) => s.say(flow, side, "tls.handshake.extensions_server_name", text(n))
+            .Protocols(names) => {
+                let list = names
+                while list.next()? is .Some(n) {
+                    s.say(flow, side, "tls.handshake.extensions_alpn_str", text(n))
+                }
+            }
+            .Versions(b) => {
+                s.numbers(flow, side, "tls.handshake.extensions.supported_version", b)
+            }
+            .Version(v) => {
+                let text = hex_number(v.to_u64(), 4)
+                s.say(flow, side, "tls.handshake.extensions.supported_version", text)
+            }
+            .Groups(b) => s.numbers(flow, side, "tls.handshake.extensions_supported_group", b)
+            .Signatures(b) => s.numbers(flow, side, "tls.handshake.sig_hash_alg", b)
+            .Keys(keys) => {
+                let list = keys
+                while list.next()? is .Some(k) {
+                    s.say(flow, side, group, "${k.group}")
+                    s.say(flow, side, key, hex(k.key))
+                }
+            }
+            .Key(k) => {
+                s.say(flow, side, group, "${k.group}")
+                s.say(flow, side, key, hex(k.key))
+            }
+            .Group(g) => {
+                s.say(flow, side, "tls.handshake.extensions_key_share_selected_group", "$g")
+            }
+            .Other => {}
+        }
+    }
+}
+
+fn State.numbers(mut s: State, flow: u64, side: u64, name: str, b: [u8]) {
+    for i in 0..b.len() / 2 {
+        s.say(flow, side, name, hex_number(std.bytes.load_u16_be(b, 2 * i).to_u64(), 4))
+    }
+}
+
+fn hex_number(n: u64, digits: u64) -> str {
+    let out = "0x"
+    for i in 0..digits { out.push(digit((n >> (4 * (digits - 1 - i))) & 15)) }
+    out
+}
+
+fn digit(x: u64) -> str { "0123456789abcdef"[x..x + 1] }
+
+fn hex(b: [u8]) -> str {
+    let out = ""
+    for x in b { out.push(digit((x >> 4).to_u64())); out.push(digit((x & 15).to_u64())) }
+    out
+}

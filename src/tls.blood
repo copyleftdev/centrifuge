@@ -1,0 +1,153 @@
+/// TLS as an observer sees it (RFC 8446 and 5246): records, and the messages of the handshake that
+/// aren't encrypted. Give it the bytes of one direction of a connection, as `Streams.ready` has
+/// them.
+namespace centrifuge
+
+@derive(Copy)
+pub struct TlsRecord {
+    /// 20 switches to encryption, 21 is an alert, 22 a handshake, 23 data, and 24 a heartbeat.
+    /// From TLS 1.3 on, 23 is also for all else that is encrypted.
+    pub kind: u8
+    /// An old number that TLS 1.3 keeps for the sake of old devices. `TlsServerHello.chosen` has the
+    /// real one.
+    pub version: u16
+    pub data: [u8]
+}
+
+pub const TLS_RECORD_HEADER: u64 = 5
+/// Encryption may add this much to the 16 KiB of a record.
+const TLS_DATA_MAX: u64 = 16_384 + 2_048
+
+/// The record at the start, or nothing if it isn't all here yet. Bytes that can't become a record
+/// are a fault at once.
+pub fn TlsRecord.of(b: [u8]) -> Option<TlsRecord> fails { Fault } {
+    if b.len() > 0 && (b[0] < 20 || b[0] > 24) { fail Fault { why: .Value, at: 0 } }
+    if b.len() > 1 && b[1] != 3 { fail Fault { why: .Value, at: 1 } }
+    if b.len() < TLS_RECORD_HEADER { return .None }
+    let length = std.bytes.load_u16_be(b, 3).to_u64()
+    if length > TLS_DATA_MAX { fail Fault { why: .Value, at: 3 } }
+    let end = TLS_RECORD_HEADER + length
+    if b.len() < end { return .None }
+    .Some(TlsRecord {
+        kind: b[0], version: std.bytes.load_u16_be(b, 1), data: b[TLS_RECORD_HEADER..end]
+    })
+}
+
+/// Reads one direction. Messages can be spread over records, so they are put together in memory
+/// that is taken once.
+pub struct Tls {
+    priv limit: u64
+    priv hand: Vec<u8>
+    /// What is in `hand` and wasn't given out.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    /// Where the message is that was given out last.
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv switched: bool = false
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct TlsStep {
+    /// How many bytes to take away before the next call. It can be 0.
+    pub used: u64
+    pub part: TlsPart
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum TlsPart {
+    /// A whole message of the handshake, of this kind. `Tls.message` has it until the next call.
+    Message(u8)
+    /// A record with a part of a message that isn't whole yet.
+    Piece
+    /// From here on, this direction is encrypted. TLS 1.3 only pretends to do this.
+    Switch
+    Alert { fatal: bool, code: u8 }
+    /// A record of this kind whose data is encrypted, or is for the program that uses TLS.
+    Hidden(u8)
+}
+
+/// Messages can be as long as `limit`. Servers with many certificates send the longest.
+pub fn Tls.new(limit: u64 = 65_536) -> Tls requires limit >= 1_024 && limit <= 16_777_216 {
+    Tls { limit, hand: Vec.filled(limit + 4 + TLS_DATA_MAX, 0) }
+}
+
+/// What the last message says, without its kind and length.
+pub fn Tls.message(t: Tls) -> [u8] { t.hand[t.start..t.end] }
+
+/// Goes on with the bytes that weren't used yet, or has nothing if it needs more of them.
+pub fn Tls.next(mut t: Tls, b: [u8]) -> Option<TlsStep> fails { Fault } {
+    if t.take_message()? is .Some(kind) { return .Some(TlsStep { used: 0, part: .Message(kind) }) }
+    let .Some(r) = TlsRecord.of(b)? else { return .None }
+    let used = TLS_RECORD_HEADER + r.data.len()
+    // Nothing may come between the parts of a message.
+    if t.from != t.to && r.kind != 22 { fail Fault { why: .Value, at: 0 } }
+    let part: TlsPart = match r.kind {
+        20 => { t.switched = true; .Switch }
+        21 if r.data.len() == 2 && !t.switched => .Alert { fatal: r.data[0] == 2, code: r.data[1] }
+        22 if !t.switched || is_second_hello(r.data) => {
+            if r.data.len() == 0 { fail Fault { why: .Value, at: 3 } }
+            t.keep(r.data)
+            if t.take_message()? is .Some(kind) { .Message(kind) } else { .Piece }
+        }
+        kind => .Hidden(kind)
+    }
+    .Some(TlsStep { used, part })
+}
+
+/// When a server of TLS 1.3 asks the client to start again, both may pretend to switch before their
+/// second hello, which isn't encrypted. Encrypted data rarely looks like one: 6 bytes have to fit.
+priv fn is_second_hello(data: [u8]) -> bool {
+    data.len() > 6 && (data[0] == 1 || data[0] == 2)
+        && std.bytes.load_u24_be(data, 1).to_u64() + 4 == data.len()
+        && std.bytes.load_u16_be(data, 4) == 0x0303
+}
+
+/// Adds data behind what is there, which is less than one message.
+priv fn Tls.keep(mut t: Tls, data: [u8]) {
+    let left = t.to - t.from
+    std.slice.copy_within(mut t.hand, 0, t.from, left)
+    let _ = std.slice.copy_bytes(mut t.hand[left..left + data.len()], data)
+    t.from = 0
+    t.to = left + data.len()
+}
+
+/// The kind of the next message, if it is whole.
+priv fn Tls.take_message(mut t: Tls) -> Option<u8> fails { Fault } {
+    let at = t.from
+    if t.to - at < 4 { return .None }
+    let length = std.bytes.load_u24_be(t.hand, at + 1).to_u64()
+    if length > t.limit { fail Fault { why: .Large, at: 0 } }
+    if t.to - at - 4 < length { return .None }
+    t.start = at + 4
+    t.end = at + 4 + length
+    t.from = t.end
+    .Some(t.hand[at])
+}
+
+/// Where the next field ends that starts with its own length in `width` bytes.
+priv fn sized(b: [u8], at: u64, width: u64) -> u64 fails { Fault } {
+    expect_bytes(b, at + width)?
+    let length: u64 = 0
+    for i in 0..width { length = length * 256 + b[at + i].to_u64() }
+    let end = at + width + length
+    expect_bytes(b, end)?
+    end
+}
+
+/// The certificates in a message of kind 11, first that of the sender. In TLS 1.3 it is encrypted.
+@derive(Copy)
+pub struct TlsCertificates { priv raw: [u8], priv at: u64 = 3 }
+
+pub fn TlsCertificates.of(b: [u8]) -> TlsCertificates fails { Fault } {
+    if sized(b, 0, 3)? != b.len() { fail Fault { why: .Value, at: 0 } }
+    TlsCertificates { raw: b }
+}
+
+/// The next one, in DER.
+pub fn TlsCertificates.next(mut c: TlsCertificates) -> Option<[u8]> fails { Fault } {
+    if c.at == c.raw.len() { return .None }
+    let start = c.at + 3
+    c.at = sized(c.raw, c.at, 3)?
+    .Some(c.raw[start..c.at])
+}

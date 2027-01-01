@@ -1,0 +1,304 @@
+/// Tests of TLS, by hand and with made-up handshakes.
+namespace centrifuge.tls_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+/// The data behind its length in `width` bytes.
+fn sized(width: u64, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..width { b.push(((data.len() >> (8 * (width - 1 - i))) & 255).to_u8()) }
+    b.push_bytes(data)
+    b
+}
+
+fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for p in parts { b.push_bytes(p) }
+    b
+}
+
+fn record(kind: u8, data: [u8]) -> Vec<u8> { join([[kind, 3, 3], sized(2, data)]) }
+fn message(kind: u8, data: [u8]) -> Vec<u8> { join([[kind], sized(3, data)]) }
+fn extension(kind: u8, data: [u8]) -> Vec<u8> { join([[0, kind], sized(2, data)]) }
+
+/// Stands for a random number.
+fn sevens() -> Vec<u8> { Vec.filled(32, 7) }
+
+fn client(extensions: [u8]) -> Vec<u8> {
+    join([
+        [3, 3], sevens(), sized(1, [1, 2, 3]), sized(2, [0x13, 1, 0xc0, 0x2f])
+        sized(1, [0]), sized(2, extensions)
+    ])
+}
+
+fn server(random: [u8], extensions: [u8]) -> Vec<u8> {
+    join([[3, 3], random.to_vec(), sized(1, []), [0x13, 2, 0], sized(2, extensions)])
+}
+
+@derive(Eq, std.Show)
+enum Heard { Message(u8, Vec<u8>), Alert(bool, u8), Switch, Hidden(u8), Fault }
+
+@budget(max_heap_allocs: 0)
+fn one(
+    mut t: centrifuge.Tls, b: [u8]
+) -> Option<centrifuge.TlsStep> fails { centrifuge.Fault } { t.next(b)? }
+
+/// Gives the bytes in random pieces, or all at once without dice.
+fn listen(b: [u8], dice: Option<Dice>, limit: u64) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let t = centrifuge.Tls.new(limit)
+    let d = dice ?? Dice { state: 0 }
+    let size = if dice is .Some(_) { 1 + d.below(90) } else { b.len() }
+    let (at, to): (u64, u64) = (0, 0)
+    for _ in 0..3 * b.len() + 9 {
+        let .Ok(got) = try one(mut t, b[at..to]) else { out.push(.Fault); return out }
+        let .Some(x) = got else {
+            if to == b.len() { return out }
+            to = std.num.min(b.len(), to + 1 + d.below(size))
+            continue
+        }
+        assert x.used <= to - at
+        match x.part {
+            .Message(kind) => out.push(.Message(kind, t.message().to_vec()))
+            .Piece => assert x.used > 5
+            .Switch => out.push(.Switch)
+            .Alert { fatal, code } => out.push(.Alert(fatal, code))
+            .Hidden(kind) => out.push(.Hidden(kind))
+        }
+        at += x.used
+    }
+    assert false
+    out
+}
+
+fn heard(b: [u8]) -> Vec<Heard> { listen(b, .None, 65_536) }
+
+test "TLS: what a client hello says" {
+    let m = client(join([
+        extension(0, sized(2, join([[0], sized(2, b"a.test")])))
+        extension(16, sized(2, join([sized(1, b"h2"), sized(1, b"http/1.1")])))
+        extension(43, sized(1, [3, 4, 3, 3])), extension(10, sized(2, [0, 29, 0, 23]))
+        extension(13, sized(2, [8, 4]))
+        extension(51, sized(2, join([[0, 29], sized(2, [9, 9]), [0, 23], sized(2, [5])])))
+        extension(99, [1, 2])
+    ]))
+    let h = centrifuge.TlsClientHello.of(m)?
+    assert h.version == 0x0303 && h.random.len() == 32 && h.session.eq([1, 2, 3])
+    assert h.ciphers.eq([0x13, 1, 0xc0, 0x2f]) && h.compressions.eq([0])
+    assert h.server()? is .Some(name) && name.eq(b"a.test")
+    let all = h.extensions
+    let seen: u64 = 0
+    while all.next()? is .Some(x) {
+        match x.read()? {
+            .Server(n) => assert n.eq(b"a.test")
+            .Protocols(names) => {
+                let list = names
+                assert list.next()? is .Some(n) && n.eq(b"h2")
+                assert list.next()? is .Some(n) && n.eq(b"http/1.1")
+                assert list.next()? is .None
+            }
+            .Versions(v) => assert v.eq([3, 4, 3, 3])
+            .Groups(g) => assert g.eq([0, 29, 0, 23])
+            .Signatures(s) => assert s.eq([8, 4])
+            .Keys(keys) => {
+                let list = keys
+                assert list.next()? is .Some(k) && k.group == 29 && k.key.eq([9, 9])
+                assert list.next()? is .Some(k) && k.group == 23 && k.key.eq([5])
+                assert list.next()? is .None
+            }
+            .Other => assert x.kind == 99 && x.data.eq([1, 2])
+            _ => assert false
+        }
+        seen += 1
+    }
+    assert seen == 7
+    // The oldest clients have no extensions, and no length of them.
+    let old = centrifuge.TlsClientHello.of(m[..46])?
+    assert old.extensions.next()? is .None && old.server()? is .None
+}
+
+test "TLS: what a server hello says, and when it isn't the real one" {
+    let chosen = extension(43, [3, 4])
+    let key = extension(51, join([[0, 29], sized(2, [9, 9])]))
+    let b = server(sevens(), join([extension(0, []), key, chosen.clone()]))
+    let h = centrifuge.TlsServerHello.of(b)?
+    assert h.cipher == 0x1302 && h.compression == 0 && h.session.len() == 0
+    assert h.version == 0x0303 && h.chosen()? == 0x0304 && !h.retry()
+    let all = h.extensions
+    assert all.next()? is .Some(x) && x.read()? is .Other
+    assert all.next()? is .Some(x) && x.read()? is .Key(k) && k.group == 29 && k.key.eq([9, 9])
+    assert centrifuge.TlsServerHello.of(server(sevens(), []))?.chosen()? == 0x0303
+    let again = centrifuge.TlsServerHello.of(server(std.crypto.sha256(b"HelloRetryRequest"), join([
+        extension(51, [0, 24]), chosen
+    ])))?
+    assert again.retry()
+    let group = again.extensions
+    assert group.next()? is .Some(x) && x.read()? is .Group(g) && g == 24
+}
+
+test "TLS: lengths that don't fit are faults" {
+    let whole = client(extension(0, sized(2, join([[0], sized(2, b"a")]))))
+    for n in 0..whole.len() {
+        // Without extensions it may end before them.
+        assert (try centrifuge.TlsClientHello.of(whole[..n])).is_err() == (n != 46)
+    }
+    let more = whole.clone()
+    more.push(0)
+    assert (try centrifuge.TlsClientHello.of(more)) is .Err(f) && f.why is .Value
+    // The ciphers are numbers of 2 bytes, so 3 bytes can't be right.
+    let odd = join([[3, 3], sevens(), [0], sized(2, [0x13, 1, 2]), sized(1, [0])])
+    assert (try centrifuge.TlsClientHello.of(odd)) is .Err(f) && f.why is .Value
+    let bad: Vec<(u8, Vec<u8>)> = [
+        (0, [0, 4, 1, 0, 1, 97]), (0, [0, 5, 0, 0, 1, 97, 98]), (0, [0, 0]), (10, [0, 3, 0, 1, 2])
+        (10, [0, 2, 0, 1, 2]), (10, [0, 2, 0, 1, 0, 2]), (16, [0, 1]), (43, [3, 3, 4, 3]), (51, [0, 9, 0]), (13, [])
+    ]
+    for (kind, data) in bad {
+        let b = client(extension(kind, data))
+        let all = centrifuge.TlsClientHello.of(b)?.extensions
+        let .Some(x) = all.next()? else { assert false; return }
+        assert (try x.read()).is_err()
+    }
+    let worse: Vec<(u8, Vec<u8>)> = [(43, [3, 4, 0]), (51, [0, 29, 0, 1, 2, 3])]
+    for (kind, data) in worse {
+        let b = server(sevens(), extension(kind, data))
+        let all = centrifuge.TlsServerHello.of(b)?.extensions
+        let .Some(x) = all.next()? else { assert false; return }
+        assert (try x.read()).is_err()
+    }
+}
+
+test "TLS: certificates are given in order" {
+    let b = sized(3, join([sized(3, [1, 2]), sized(3, []), sized(3, [3])]))
+    let all = centrifuge.TlsCertificates.of(b)?
+    assert all.next()? is .Some(c) && c.eq([1, 2])
+    assert all.next()? is .Some(c) && c.len() == 0
+    assert all.next()? is .Some(c) && c.eq([3])
+    assert all.next()? is .None
+    assert (try centrifuge.TlsCertificates.of(b[..8])).is_err()
+    let more = b.clone()
+    more.push(0)
+    assert (try centrifuge.TlsCertificates.of(more)).is_err()
+}
+
+test "TLS: what can't be a record is a fault at once" {
+    for b in [[19u8].to_vec(), [25], [22, 2], [22, 3, 3, 0x48, 1]] { assert heard(b) == [.Fault] }
+    assert heard([22, 3, 3, 0x48, 0]).len() == 0
+    assert heard(record(22, [])) == [.Fault]
+}
+
+test "TLS: nothing may come between the parts of a message" {
+    let m = message(1, client([]))
+    for kind in [20u8, 21, 23, 24] {
+        assert heard(join([record(22, m[..9]), record(kind, [1, 1])])) == [.Fault]
+    }
+    assert heard(join([record(22, m[..9]), record(22, m[9..])])) == [.Message(1, client([]))]
+}
+
+test "TLS: what is encrypted isn't read, but the hellos after a retry are" {
+    let hello = message(1, client([]))
+    let answer = message(2, server(sevens(), []))
+    let switch = record(20, [1])
+    for (kind, m) in [(1u8, hello), (2, answer)] {
+        let got = heard(join([switch.clone(), record(22, m), record(22, [1, 2, 3, 4, 5, 6, 7, 8])]))
+        assert got == [.Switch, .Message(kind, m[4..].to_vec()), .Hidden(22)]
+        // One byte more or less, and it isn't one.
+        assert heard(join([switch.clone(), record(22, m[..m.len() - 1])])) == [.Switch, .Hidden(22)]
+    }
+    assert heard(join([switch.clone(), record(22, message(3, client([])))])) == [.Switch, .Hidden(22)]
+    assert heard(record(21, [2, 40])) == [.Alert(true, 40)]
+    assert heard(join([switch.clone(), record(21, [1, 0])])) == [.Switch, .Hidden(21)]
+    assert heard(record(21, [1, 2, 3])) == [.Hidden(21)]
+    assert heard(join([record(23, [1]), record(24, [])])) == [.Hidden(23), .Hidden(24)]
+}
+
+test "TLS: a message may be as long as the limit" {
+    for (size, fits) in [(1_024u64, true), (1_025, false)] {
+        let m = message(11, [1u8 for _ in 0..size])
+        let got = listen(record(22, m), .None, 1_024)
+        assert got.len() == 1 && (got[0] == .Fault) == !fits
+    }
+}
+
+/// Messages of any length, in records that don't care where a message ends.
+fn handshake(mut d: Dice, mut want: Vec<Heard>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for _ in 0..1 + d.below(8) {
+        let data: Vec<u8> = []
+        for _ in 0..d.below(3) * d.below(400) { data.push(d.roll().to_u8()) }
+        let kind = d.below(25).to_u8()
+        all.push_bytes(message(kind, data))
+        want.push(.Message(kind, data))
+    }
+    let b: Vec<u8> = []
+    let (at, most): (u64, u64) = (0, 1 + d.below(600))
+    while at < all.len() {
+        let n = std.num.min(all.len() - at, 1 + d.below(most))
+        b.push_bytes(record(22, all[at..at + n]))
+        at += n
+    }
+    b
+}
+
+test "TLS: handshakes are heard as they were said, in any records and pieces" (seed: u64) {
+    let d = Dice { state: seed }
+    for _ in 0..30 {
+        let want: Vec<Heard> = []
+        let b = handshake(mut d, mut want)
+        assert heard(b) == want
+        assert listen(b, .Some(Dice { state: d.roll() }), 1_024) == want
+    }
+}
+
+/// Reads all of a hello, and never allocates.
+@budget(max_heap_allocs: 0)
+fn read_hello(b: [u8], is_server: bool) -> u64 fails { centrifuge.Fault } {
+    let all = if is_server { centrifuge.TlsServerHello.of(b)?.extensions } else {
+        centrifuge.TlsClientHello.of(b)?.extensions
+    }
+    let n: u64 = 1
+    while all.next()? is .Some(x) {
+        n += 1
+        match x.read()? {
+            .Protocols(names) => { let list = names; while list.next()? is .Some(_) { n += 1 } }
+            .Keys(keys) => { let list = keys; while list.next()? is .Some(_) { n += 1 } }
+            _ => {}
+        }
+    }
+    n
+}
+
+test "TLS: damaged handshakes and hellos never trap" (seed: u64) {
+    let d = Dice { state: seed }
+    let (read, faults): (u64, u64) = (0, 0)
+    for _ in 0..150 {
+        let want: Vec<Heard> = []
+        let b = handshake(mut d, mut want)
+        for _ in 0..1 + d.below(3) { b[d.below(b.len())] = d.roll().to_u8() }
+        assert heard(b) == listen(b, .Some(Dice { state: d.roll() }), 65_536)
+        let is_server = d.below(2) == 0
+        let x: Vec<u8> = []
+        for _ in 0..1 + d.below(5) {
+            let kind = [0u8, 10, 13, 16, 43, 51, 99][d.below(7)]
+            let data: Vec<u8> = []
+            for _ in 0..d.below(12) { data.push((d.below(5) / 2).to_u8()) }
+            let inner = sized(if kind == 43 { 1 } else { 2 }, data)
+            x.push_bytes(extension(kind, if d.below(4) == 0 { data } else { inner }))
+        }
+        let m = if is_server { server(sevens(), x) } else { client(x) }
+        if d.below(2) == 0 { m[34 + d.below(m.len() - 34)] = d.roll().to_u8() }
+        if d.below(4) == 0 { m.truncate(d.below(m.len() + 1)) }
+        match try read_hello(m, is_server) { .Ok(_) => { read += 1 }, .Err(_) => { faults += 1 } }
+    }
+    assert read > 3 && faults > 20
+}

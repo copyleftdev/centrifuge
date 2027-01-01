@@ -50,6 +50,39 @@ if streams.add(frame, tube) is .Turn(t) {
 - **Forged packets do little.** Segments with a wrong checksum are refused. A reset has to be in the
   window, and a new start inside a running connection needs the answer of the other end.
 
+## TLS and HTTP
+
+Both read one direction's bytes, as `streams.ready` has them, and say how many they used. A message may
+be spread over any number of packets.
+
+```blood
+match centrifuge.speech(bytes) { .Tls => .., .Http => .., _ => .. }    // whatever the port
+
+if tls[side].next(bytes)? is .Some(s) {                // one `Tls.new()` for each side
+    if s.part is .Message(1) {
+        let name = centrifuge.TlsClientHello.of(tls[side].message())?.server()?
+    }
+    streams.consume(flow, side, s.used)
+}
+if http.next(side, bytes, ended)? is .Some(s) {        // one `Http.new()` for both sides
+    if s.part is .Head { from, to, .. } {
+        let host = centrifuge.HttpHead.of(bytes[from..to])?.field("host")?
+    }
+    streams.consume(flow, side, s.used)
+}
+```
+
+`examples/talk` is a whole program that does this.
+
+- **TLS is read up to where it is encrypted.** That is both hellos, and up to version 1.2 also the
+  certificates. Nothing is decrypted. The second hellos after a retry are found too.
+- **HTTP bodies end where they end.** Each message ends by its length, its chunks or the end of the
+  connection, and answers to HEAD and CONNECT are matched with their requests. Bodies stay as they
+  were sent: they aren't unpacked.
+- **Smuggling doesn't pass.** Servers that disagree on where a message ends can be made to see
+  different requests. Lengths that differ, codings that hide the chunks, a space before a colon or a
+  lone CR are faults. A message with a length and chunks goes on as RFC 9112 says, and is `unclear`.
+
 ## What it reads
 
 | | |
@@ -61,10 +94,12 @@ if streams.add(frame, tube) is .Turn(t) {
 | Groups | IGMP 1, 2 and 3, with sources and records |
 | Transport | TCP with options, UDP, ICMP and ICMPv6 (the common header, and the packets they quote), SCTP with its chunks, parameters and causes, also in UDP |
 | Application | DNS, mDNS and LLMNR: 27 record types, EDNS, DNSSEC, SVCB and HTTPS |
+| Secured | TLS records, alerts and handshake messages. Hellos with server name, ALPN, versions, groups, signatures and keys. Certificates as DER |
+| Web | HTTP/1.0 and 1.1: heads, fields, bodies by length, chunks or close, trailers, pipelines, and switches to another protocol |
 | Put together | IPv4 and IPv6 fragments, TCP streams |
 | Checksums | IP, TCP, UDP, SCTP, ICMP, IGMP, GRE, also those a network card was still to finish |
 
-Not yet: QUIC, TLS, HTTP, DHCP, NTP, PPP, ERSPAN, NSH, the bodies of most ICMP messages,
+Not yet: QUIC, HTTP/2, what is inside a certificate, DHCP, NTP, PPP, ERSPAN, NSH, the bodies of most ICMP messages,
 and putting SCTP messages back together that were sent in pieces.
 What an MPLS label stands for isn't in the packet: IP is found by its version, and anything else, like
 Ethernet over MPLS, is given as data. `spin` only reads DNS over TCP if a segment starts with a
@@ -78,8 +113,10 @@ message and holds all of it.
 | Made-up packets | The public captures have few IGMP and SCTP packets, so `spec/made_up.py`, which shares no code with the library, writes 10,000 with every kind of message. Of 688,000 values in two such sets, all agree with tshark. It shows one field as the coded byte, which is seconds here. |
 | Damaged input | 4.8 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. |
 | Real connections | `spec/real_traffic.py` lets 48 streams and 40 large datagrams of the Linux kernel cross a link that loses 3% of packets, repeats 2% and reorders them. In 6 runs of 8 to 10 MB, every byte was the one that the receiving program got. With about 75 frames taken out of each capture, exactly the missing bytes were reported as holes. |
+| Real TLS and HTTP | `spec/real_talk.py` records curl, OpenSSL and a pipelining client talking to nginx, once over a good link and once over one that loses 2% of packets. It covers TLS 1.2 and 1.3, a retry, refusals, client certificates, long certificate chains, HEAD, ranges, chunks both ways and compression. In 20 recordings of each, 57,000 and 55,453 values are the same as in tshark, and 1,547 more are in connections that tshark gave up on. Every whole file and every upload has the length and checksum of the original. Ranges and compressed bodies aren't compared, and tshark loses its way in the pipeline, so there only the bodies are checked. |
+| Made-up TLS and HTTP | 80,000 HTTP connections and 60,000 TLS handshakes are heard as they were said, however they are cut into pieces. 700,000 damaged ones don't trap, and the cut changes nothing there either. |
 | Made-up connections | 1,000 seeds of a simulated network for streams and for fragments each, with loss, repeats, other segment boundaries, and sequence numbers that pass zero. |
-| The tests themselves | `spec/mistakes.py` plants 93 mistakes, one at a time. All are caught. |
+| The tests themselves | `spec/mistakes.py` plants 157 mistakes, one at a time. All are caught. |
 | Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 17 ns a frame, 48 ns with all checksums, and 77 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 18 to 19 ns for its layers. |
 
 tshark can't read 14 of the files at all, so those weren't compared.
@@ -88,5 +125,6 @@ tshark can't read 14 of the files at all, so those weren't compared.
 
 `examples/spin` prints every field of a capture file, under the names that Wireshark has for them.
 `examples/follow` prints what its TCP connections and fragmented packets carried.
+`examples/talk` prints the TLS handshakes and HTTP messages in them.
 
 MIT or Apache-2.0.

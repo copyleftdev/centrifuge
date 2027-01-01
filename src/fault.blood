@@ -8,6 +8,8 @@ pub enum Why {
     Short
     /// A field has a value that can't be, or that another field contradicts.
     Value
+    /// It is longer than the limit that was set for it.
+    Large
 }
 
 /// What is wrong, and how far into the bytes that were given.

@@ -1,0 +1,236 @@
+/// HTTP/1 (RFC 9112): heads, and where each message ends. Give it the bytes of both directions of a
+/// connection, as `Streams.ready` has them.
+///
+/// Programs that don't agree on where a message ends can be made to see different requests. So what
+/// the RFC calls an error is a fault here, and never a guess.
+namespace centrifuge
+
+/// The first lines of a request or a response, up to the empty one.
+@derive(Copy)
+pub struct HttpHead {
+    priv raw: [u8]
+    priv asks: bool
+    /// The ends of the method and the target, or the start and end of the reason.
+    priv first: u64
+    priv second: u64
+    priv fields_at: u64
+    pub status: u16
+    /// The version after "HTTP/", as 10 or 11.
+    pub version: u8
+}
+
+/// Reads a head, which has to be whole.
+pub fn HttpHead.of(b: [u8]) -> HttpHead fails { Fault } {
+    let (end, next) = line(b, 0)?
+    let answers = std.bytes.starts_with(b, b"HTTP/")
+    if answers { status_line(b, end, next)? } else { request_line(b, end, next)? }
+}
+
+pub fn HttpHead.is_request(h: HttpHead) -> bool { h.asks }
+/// Empty in a response.
+pub fn HttpHead.method(h: HttpHead) -> [u8] { if h.asks { h.raw[..h.first] } else { h.raw[..0] } }
+pub fn HttpHead.target(h: HttpHead) -> [u8] {
+    if h.asks { h.raw[h.first + 1..h.second] } else { h.raw[..0] }
+}
+/// What the server wrote after the status. Empty in a request.
+pub fn HttpHead.reason(h: HttpHead) -> [u8] {
+    if h.asks { h.raw[..0] } else { h.raw[h.first..h.second] }
+}
+pub fn HttpHead.fields(h: HttpHead) -> HttpFields { HttpFields { raw: h.raw, at: h.fields_at } }
+
+/// The first field with this name, in any case of letters.
+pub fn HttpHead.field(h: HttpHead, name: str) -> Option<[u8]> fails { Fault } {
+    let at = h.fields_at
+    while field_at(h.raw, at)? is .Some((f, next)) {
+        if f.is(name) { return .Some(f.value) }
+        at = next
+    }
+    .None
+}
+
+/// The end of the line at `at`, and the start of the next. A line may end without a CR, but a CR
+/// anywhere else would be the end of a line for some programs.
+priv fn line(b: [u8], at: u64) -> (u64, u64) fails { Fault } {
+    let stop = std.bytes.find_byte(b, at, b.len(), '\n')
+    if stop == b.len() { fail Fault { why: .Short, at: stop } }
+    let end = if stop > at && b[stop - 1] == '\r' { stop - 1 } else { stop }
+    let stray = std.bytes.find_byte(b, at, end, '\r')
+    if stray != end { fail Fault { why: .Value, at: stray } }
+    (end, stop + 1)
+}
+
+/// `HTTP/1.1` as 11.
+priv fn version(b: [u8], at: u64) -> u8 fails { Fault } {
+    let digits = b[at + 5] >= '0' && b[at + 5] <= '9' && b[at + 7] >= '0' && b[at + 7] <= '9'
+    let right = b[at..at + 5].eq(b"HTTP/") && b[at + 6] == '.' && digits
+    if !right { fail Fault { why: .Value, at } }
+    (b[at + 5] - '0') * 10 + (b[at + 7] - '0')
+}
+
+priv fn status_line(b: [u8], end: u64, next: u64) -> HttpHead fails { Fault } {
+    if end < 12 || b[8] != ' ' { fail Fault { why: .Value, at: std.num.min(end, 8) } }
+    let status: u16 = 0
+    for i in 9u64..12 {
+        if b[i] < '0' || b[i] > '9' { fail Fault { why: .Value, at: i } }
+        status = status * 10 + (b[i] - '0').to_u16()
+    }
+    if status < 100 || (end > 12 && b[12] != ' ') { fail Fault { why: .Value, at: 9 } }
+    HttpHead {
+        raw: b, asks: false, first: std.num.min(13, end), second: end, fields_at: next, status
+        version: version(b, 0)?
+    }
+}
+
+priv fn request_line(b: [u8], end: u64, next: u64) -> HttpHead fails { Fault } {
+    let method = std.bytes.find_byte(b, 0, end, ' ')
+    // At least one byte each, two spaces, and the version.
+    if method == 0 || end < method + 11 { fail Fault { why: .Value, at: 0 } }
+    for i in 0..method { if !is_token(b[i]) { fail Fault { why: .Value, at: i } } }
+    let target = end - 9
+    if b[target] != ' ' { fail Fault { why: .Value, at: target } }
+    for i in method + 1..target {
+        if b[i] <= ' ' || b[i] == 127 { fail Fault { why: .Value, at: i } }
+    }
+    HttpHead {
+        raw: b, asks: true, first: method, second: target, fields_at: next, status: 0
+        version: version(b, target + 1)?
+    }
+}
+
+/// Whether a name can have this character (RFC 9110, 5.6.2).
+priv fn is_token(c: u8) -> bool {
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' => true
+        '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+        _ => (c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z')
+    }
+}
+
+/// The fields of a head, or those after a body in chunks.
+@derive(Copy)
+pub struct HttpFields { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub struct HttpField {
+    pub name: [u8]
+    /// Without the space around it.
+    pub value: [u8]
+    /// It goes on over more lines, whose ends are in the value. This was given up long ago.
+    pub folded: bool
+}
+
+/// Reads fields up to an empty line, as in `HttpPart.Fields`.
+pub fn HttpFields.of(b: [u8]) -> HttpFields { HttpFields { raw: b } }
+
+pub fn HttpField.is(f: HttpField, name: str) -> bool {
+    f.name.len() == name.len() && std.bytes.eq_ignore_ascii_case(f.name, 0, f.name.len(), name)
+}
+
+pub fn HttpFields.next(mut f: HttpFields) -> Option<HttpField> fails { Fault } {
+    let .Some((one, next)) = field_at(f.raw, f.at)? else { return .None }
+    f.at = next
+    .Some(one)
+}
+
+/// The field at this place, and where the next one is. There is none at an empty line.
+priv fn field_at(b: [u8], at: u64) -> Option<(HttpField, u64)> fails { Fault } {
+    let (end, next) = line(b, at)?
+    if end == at { return .None }
+    let colon = std.bytes.find_byte(b, at, end, ':')
+    if colon == at || colon == end { fail Fault { why: .Value, at } }
+    // A space before the colon has fooled many programs.
+    for i in at..colon { if !is_token(b[i]) { fail Fault { why: .Value, at: i } } }
+    let folded = false
+    while next < b.len() && (b[next] == ' ' || b[next] == '\t') {
+        let (more, after) = line(b, next)?
+        folded = true
+        end = more
+        next = after
+    }
+    .Some((HttpField { name: b[at..colon], value: trim(b[colon + 1..end]), folded }, next))
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn trim(b: [u8]) -> [u8] {
+    let (from, to): (u64, u64) = (0, b.len())
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    b[from..to]
+}
+
+/// How the end of a body is found.
+@derive(Copy, Eq, std.Show)
+priv enum Body { Nothing, Length(u64), Chunks, Close }
+
+@derive(Copy)
+priv struct Framing { body: Body, both: bool }
+
+/// What the fields say about the body (RFC 9112, 6.3).
+priv fn framing(h: HttpHead) -> Framing fails { Fault } {
+    let length: Option<u64> = .None
+    let coded = false
+    let chunks = false
+    let all = h.fields()
+    while all.next()? is .Some(f) {
+        if f.is("content-length") {
+            let n = lengths(f.value)?
+            if length is .Some(other) && other != n { fail Fault { why: .Value, at: all.at } }
+            length = .Some(n)
+        }
+        if f.is("transfer-encoding") {
+            // Chunks have to be the last coding, and only once.
+            if chunks || f.folded { fail Fault { why: .Value, at: all.at } }
+            coded = true
+            chunks = ends_in_chunks(f.value)?
+        }
+    }
+    if coded && !chunks && h.asks { fail Fault { why: .Value, at: h.fields_at } }
+    let body: Body = if chunks { .Chunks } else if coded { .Close } else if length is .Some(n) {
+        .Length(n)
+    } else if h.asks { .Nothing } else { .Close }
+    // Version 1.0 has no codings, so its programs wouldn't see them.
+    Framing { body, both: coded && (length is .Some(_) || h.version < 11) }
+}
+
+/// A length, which may be there more than once if it always is the same.
+priv fn lengths(b: [u8]) -> u64 fails { Fault } {
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    for _ in 0..=b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), ',')
+        let n = decimal(trim(b[at..end]))?
+        if found is .Some(other) && other != n { fail Fault { why: .Value, at } }
+        found = .Some(n)
+        if end == b.len() { return n }
+        at = end + 1
+    }
+    fail Fault { why: .Value, at: 0 }
+}
+
+/// Only digits, and few enough to fit.
+priv fn decimal(b: [u8]) -> u64 fails { Fault } {
+    if b.len() == 0 || b.len() > 18 { fail Fault { why: .Value, at: 0 } }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { fail Fault { why: .Value, at: 0 } }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn is_chunked(b: [u8]) -> bool {
+    b.len() == 7 && std.bytes.eq_ignore_ascii_case(b, 0, 7, "chunked")
+}
+
+priv fn ends_in_chunks(b: [u8]) -> bool fails { Fault } {
+    let at: u64 = 0
+    for _ in 0..=b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), ',')
+        let chunks = is_chunked(trim(b[at..end]))
+        if end == b.len() { return chunks }
+        if chunks { fail Fault { why: .Value, at } }
+        at = end + 1
+    }
+    false
+}

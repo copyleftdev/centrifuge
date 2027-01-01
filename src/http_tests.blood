@@ -1,0 +1,275 @@
+/// Tests of HTTP/1, by hand and with made-up connections.
+namespace centrifuge.http_tests
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+/// What was heard from one side: heads, trailers, bodies with length and CRC, and faults.
+@derive(Copy, Eq, std.Show)
+enum Heard { Head(u64, bool), Trailers(u64), Body(u64, u32), Other, Fault }
+
+@budget(max_heap_allocs: 0)
+fn one(
+    mut h: centrifuge.Http, side: u64, b: [u8], ended: bool
+) -> Option<centrifuge.HttpStep> fails { centrifuge.Fault } { h.next(side, b, ended)? }
+
+/// Gives the bytes in random pieces, or all at once without dice.
+fn listen(mut h: centrifuge.Http, side: u64, b: [u8], dice: Option<Dice>) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let d = dice ?? Dice { state: 0 }
+    let size = if dice is .Some(_) { 1 + d.below(40) } else { b.len() }
+    let (at, to, length, sum): (u64, u64, u64, u32) = (0, 0, 0, 0)
+    for _ in 0..10 * b.len() + 100 {
+        let .Ok(got) = try one(mut h, side, b[at..to], to == b.len()) else {
+            out.push(.Fault)
+            return out
+        }
+        let .Some(x) = got else {
+            if to == b.len() { return out }
+            to = std.num.min(b.len(), to + 1 + d.below(size))
+            continue
+        }
+        assert x.used <= to - at
+        match x.part {
+            .Head { from, to: end, unclear } => {
+                assert from <= end && end == x.used
+                out.push(.Head(end - from, unclear))
+            }
+            .Fields { from, to: end } => { assert end == x.used; out.push(.Trailers(end - from)) }
+            .Body { from, to: end } => {
+                assert from <= end && end <= x.used
+                length += end - from
+                sum = std.hash.crc32_from(sum, b[at + from..at + end])
+            }
+            .End => { out.push(.Body(length, sum)); length = 0; sum = 0 }
+            .Other => out.push(.Other)
+        }
+        at += x.used
+    }
+    assert false
+    out
+}
+
+fn heard(side: u64, b: [u8]) -> Vec<Heard> {
+    let h = centrifuge.Http.new()
+    listen(mut h, side, b, .None)
+}
+
+fn is_fault(b: [u8]) -> bool { heard(0, b).contains(.Fault) }
+
+test "HTTP: what is in a head" {
+    let b = b"GET /a?b HTTP/1.1\r\nHost: x\r\nEmpty:\r\nLong: a\r\n\t b \r\nhOsT:  y\t\r\n\r\n"
+    let h = centrifuge.HttpHead.of(b)?
+    assert h.is_request() && h.method().eq(b"GET") && h.target().eq(b"/a?b") && h.version == 11
+    assert h.status == 0 && h.reason().len() == 0
+    assert h.field("HOST")? is .Some(v) && v.eq(b"x")
+    assert h.field("empty")? is .Some(v) && v.len() == 0
+    assert h.field("none")? is .None
+    let all = h.fields()
+    let (count, folded): (u64, u64) = (0, 0)
+    while all.next()? is .Some(f) {
+        count += 1
+        if f.folded { folded += 1; assert f.is("long") && f.value.eq(b"a\r\n\t b") }
+        if count == 4 { assert f.value.eq(b"y") }
+    }
+    assert count == 4 && folded == 1
+    let a = centrifuge.HttpHead.of(b"HTTP/1.0 404 Not Found\n\n")?
+    assert !a.is_request() && a.status == 404 && a.reason().eq(b"Not Found") && a.version == 10
+    assert a.method().len() == 0 && a.target().len() == 0
+    assert centrifuge.HttpHead.of(b"HTTP/1.1 200\r\n\r\n")?.reason().len() == 0
+    assert centrifuge.HttpHead.of(b"HTTP/1.1 200 \r\n\r\n")?.reason().len() == 0
+}
+
+test "HTTP: lines that programs read in different ways are faults" {
+    let bad: Vec<[u8]> = [
+        b"GET  HTTP/1.1\r\n\r\n", b"GET /a b HTTP/1.1\r\n\r\n", b"GET /\r\n\r\n"
+        b" GET / HTTP/1.1\r\n\r\n", b"G(T / HTTP/1.1\r\n\r\n", b"GET / HTTP/1,1\r\n\r\n"
+        b"GET / HTTP/2.0\r\n\r\n", b"GET / HTTP/1.1\r\nA : b\r\n\r\n", b"\rGET / HTTP/1.1\r\n\r\n"
+        b"GET / HTTP/1.1\r\n: b\r\n\r\n", b"GET / HTTP/1.1\r\nA\r\n\r\n"
+        b"GET / HTTP/1.1\r\nA: b\rC: d\r\n\r\n", b"GET / HTTP/1.1\r\n A: b\r\n\r\n"
+        b"HTTP/1.1 20 OK\r\n\r\n", b"HTTP/1.1 2000 OK\r\n\r\n", b"HTTP/1.1 099 OK\r\n\r\n"
+        b"HTTP/1.1 2x0 OK\r\n\r\n", b"HTTP/3.0 200 OK\r\n\r\n"
+    ]
+    for b in bad { assert is_fault(b) }
+    assert !is_fault(b"\r\n\nGET / HTTP/1.1\r\nA: b\r\n\r\n")
+}
+
+test "HTTP: a body whose length can be read in two ways is a fault, or unclear" {
+    let post = "POST / HTTP/1.1\r\n"
+    let bad = [
+        "Content-Length: 1\r\nContent-Length: 2\r\n", "Content-Length: 1, 2\r\n"
+        "Content-Length: +1\r\n", "Content-Length: 1 1\r\n", "Content-Length:\r\n"
+        "Content-Length: 1,\r\n", "Content-Length: 1234567890123456789\r\n"
+        "Transfer-Encoding: gzip\r\n", "Transfer-Encoding: chunked, gzip\r\n"
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"
+        "Transfer-Encoding: chunked, chunked\r\n", "Transfer-Encoding: xchunked\r\n"
+        "Transfer-Encoding: gzip,\r\n chunked\r\n", "Transfer-Encoding:\r\n"
+    ]
+    for x in bad { assert is_fault(std.bytes.of_str("$post$x\r\n")) }
+    let same = heard(0, b"POST / HTTP/1.1\r\nContent-Length: 1, 1\r\ncontent-length: 1\r\n\r\nx")
+    assert same.len() == 2 && same[1] == .Body(1, std.hash.crc32(b"x"))
+    let two = "Content-Length: 3\r\nTransfer-Encoding: gzip, Chunked\r\n"
+    let both = heard(0, std.bytes.of_str("$post$two\r\n0\r\n\r\n"))
+    assert both.len() == 2 && both[0] is .Head(_, true) && both[1] == .Body(0, 0)
+    let old = heard(0, b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert old[0] is .Head(_, true)
+    assert heard(1, b"HTTP/1.1 200 \r\nTransfer-Encoding: gzip,\r\n chunked\r\n\r\n") == [.Fault]
+    // An answer in another coding goes on to the end.
+    let gzip = heard(1, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n")
+    assert gzip.len() == 2 && gzip[1] == .Body(5, std.hash.crc32(b"0\r\n\r\n"))
+}
+
+test "HTTP: chunks are read strictly" {
+    let head = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let bad = [
+        "1\nx\r\n0\r\n\r\n", "1\r\nxyz0\r\n\r\n", "1\r\nx\n0\r\n\r\n", "\r\n", "x\r\n", "-1\r\n"
+        "0x1\r\nx\r\n0\r\n\r\n", "1 1\r\n", "fffffffffffffffff\r\n", "0\r\n\n", "0\r\n\rx"
+    ]
+    for x in bad { assert is_fault(std.bytes.of_str("$head$x")) }
+    let good = heard(0, std.bytes.of_str("${head}00A ;a=b\r\n0123456789\r\n0;x\r\nT: u\r\n\r\n"))
+    assert good.len() == 3 && good[1] == .Trailers(8)
+    assert good[2] == .Body(10, std.hash.crc32(b"0123456789"))
+    let long = "1;${"x".repeat(1_100)}"
+    assert is_fault(std.bytes.of_str("$head$long"))
+}
+
+test "HTTP: the request decides whether an answer has a body" {
+    let h = centrifuge.Http.new()
+    let asked = b"HEAD / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\nCONNECT a:1 HTTP/1.1\r\n\r\nany"
+    let _ = listen(mut h, 0, asked, .None)
+    let nine = "Content-Length: 9\r\n\r\n"
+    let early = "HTTP/1.1 103 \r\n${nine}HTTP/1.1 200 \r\n$nine"
+    let late = "HTTP/1.1 200 \r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 \r\n$nine"
+    let got = listen(mut h, 1, std.bytes.of_str("$early${late}any"), .None)
+    assert got.len() == 8
+    assert got[1] == .Body(0, 0) && got[3] == .Body(0, 0)
+    assert got[5] == .Body(2, std.hash.crc32(b"ok"))
+    assert got[6] is .Head(_, _) && got[7] == .Other
+    for status in ["204", "304"] {
+        let b = std.bytes.of_str("HTTP/1.1 $status \r\nContent-Length: 9\r\n\r\n")
+        assert heard(1, b)[1] == .Body(0, 0)
+    }
+    assert heard(0, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")[1] == .Other
+    let up = centrifuge.Http.new()
+    let _ = listen(mut up, 0, b"GET / HTTP/1.1\r\nUpgrade: x\r\n\r\n", .None)
+    assert listen(mut up, 1, b"HTTP/1.1 101 \r\n\r\nabc", .None)[1] == .Other
+    assert up.next(0, b"xyz", false)? is .Some(s) && s.part == .Other && s.used == 0
+    assert up.next(0, b"xyz", false)? is .None
+}
+
+test "HTTP: limits hold" {
+    let h = centrifuge.Http.new(64)
+    let long = std.bytes.of_str("GET /${"a".repeat(64)} HTTP/1.1\r\n\r\n")
+    assert (try h.next(0, long, false)) is .Err(f) && f.why is .Large
+    assert (try h.next(0, long[..65], false)) is .Err(f) && f.why is .Large
+    assert h.next(0, long[..64], false)? is .None
+    // 32 requests can wait. After more, an answer could be for another one.
+    let many = centrifuge.Http.new()
+    let all = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n".repeat(32))
+    assert !listen(mut many, 0, all, .None).contains(.Fault)
+    let more = many
+    let _ = listen(mut more, 0, b"GET / HTTP/1.1\r\n\r\n", .None)
+    let answer = b"HTTP/1.1 204 \r\n\r\n"
+    assert listen(mut many, 1, answer, .None).len() == 2
+    assert listen(mut more, 1, answer, .None)[0] == .Fault
+}
+
+test "the first bytes say what is spoken" {
+    let of: Vec<([u8], centrifuge.Speech)> = [
+        (b"", .TooFew), (b"GE", .TooFew), (b"GET /", .Http), (b"M-SEARCH *", .Http)
+        (b"HTTP/1", .TooFew), (b"HTTP/1.1", .Http), (b"SSH-2.0-x", .Other), (b"A b", .Other)
+        (b"ABCDEFGHIJKLMNOPQRSTU", .Other), (b"\x16\x03\x01\x00", .TooFew)
+        (b"\x16\x03\x01\x00\x05\x01", .Tls), (b"\x16\x03\x01\x00\x05\x0b", .Other)
+        (b"\x15\x03\x03\x00\x02", .Tls), (b"\x15\x03\x03\x00\x1a", .Other)
+    ]
+    for (b, want) in of { assert centrifuge.speech(b) == want }
+}
+
+/// Adds a message with a body, and what has to be heard of it.
+fn message(mut out: Vec<u8>, mut want: Vec<Heard>, mut d: Dice, first: str, empty: bool) {
+    let body: Vec<u8> = []
+    for _ in 0..d.below(4) * d.below(60) { body.push(d.roll().to_u8()) }
+    let chunks = d.below(2) == 0
+    let end = if d.below(3) == 0 { "\n" } else { "\r\n" }
+    let how = if chunks { "Transfer-encoding: Chunked" } else { "content-length:${body.len()}" }
+    let head = "$first$end${"X: y$end".repeat(d.below(3))}$how$end$end"
+    out.push_bytes(std.bytes.of_str(head))
+    want.push(.Head(head.len(), false))
+    if empty { want.push(.Body(0, 0)); return }
+    if !chunks { out.push_bytes(body); want.push(.Body(body.len(), std.hash.crc32(body))); return }
+    let at: u64 = 0
+    while at < body.len() {
+        let n = 1 + d.below(body.len() - at)
+        out.push_bytes(std.bytes.of_str("${hex(n)}\r\n"))
+        out.push_bytes(body[at..at + n])
+        out.push_bytes(b"\r\n")
+        at += n
+    }
+    out.push_bytes(b"0\r\n")
+    if d.below(2) == 0 { out.push_bytes(b"T: u\r\n\r\n"); want.push(.Trailers(8)) } else {
+        out.push_bytes(b"\r\n")
+    }
+    want.push(.Body(body.len(), std.hash.crc32(body)))
+}
+
+/// As two digits.
+fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    "${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}"
+}
+
+test "HTTP: made-up connections are heard as they were said, in any pieces" (seed: u64) {
+    let d = Dice { state: seed }
+    for _ in 0..40 {
+        let (asked, answered): (Vec<u8>, Vec<u8>) = ([], [])
+        let (want_asked, want_answered): (Vec<Heard>, Vec<Heard>) = ([], [])
+        for _ in 0..1 + d.below(12) {
+            let head = d.below(4) == 0
+            let method = if head { "HEAD" } else { "POST" }
+            message(mut asked, mut want_asked, mut d, "$method / HTTP/1.1", false)
+            if d.below(5) == 0 {
+                message(mut answered, mut want_answered, mut d, "HTTP/1.1 100 Continue", true)
+            }
+            message(mut answered, mut want_answered, mut d, "HTTP/1.1 200 OK", head)
+        }
+        for cut in [false, true] {
+            let h = centrifuge.Http.new()
+            let dice: Option<Dice> = if cut { .Some(Dice { state: d.roll() }) } else { .None }
+            assert listen(mut h, 0, asked, dice) == want_asked
+            assert listen(mut h, 1, answered, dice) == want_answered
+        }
+    }
+}
+
+test "HTTP: damaged connections end, and pieces change nothing" (seed: u64) {
+    let d = Dice { state: seed }
+    let (faults, whole): (u64, u64) = (0, 0)
+    for _ in 0..200 {
+        let b: Vec<u8> = []
+        let want: Vec<Heard> = []
+        let side = d.below(2)
+        let first = if side == 0 { "POST / HTTP/1.1" } else { "HTTP/1.1 200 OK" }
+        for _ in 0..1 + d.below(4) { message(mut b, mut want, mut d, first, false) }
+        for _ in 0..1 + d.below(3) {
+            let i = d.below(b.len())
+            let some = b"\r\n :;,0aA\x00"
+            b[i] = if d.below(3) == 0 { d.roll().to_u8() } else { some[d.below(some.len())] }
+        }
+        if d.below(3) == 0 { b.truncate(d.below(b.len() + 1)) }
+        let (h, g) = (centrifuge.Http.new(), centrifuge.Http.new())
+        let all = listen(mut h, side, b, .None)
+        assert all == listen(mut g, side, b, .Some(Dice { state: d.roll() }))
+        if all.contains(.Fault) { faults += 1 } else { whole += 1 }
+    }
+    assert faults > 20 && whole > 5
+}

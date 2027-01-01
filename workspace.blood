@@ -1,4 +1,4 @@
 /// The package at the root is the library. The examples show what it can do.
 Workspace {
-    members: [".", "examples/spin", "examples/bench", "examples/follow"]
+    members: [".", "examples/spin", "examples/bench", "examples/follow", "examples/talk"]
 }

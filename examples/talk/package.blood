@@ -1,0 +1,9 @@
+/// Prints what TLS and HTTP/1 connections in capture files said.
+Package {
+    name: "centrifuge_talk"
+    version: "0.1.0"
+    src: "src"
+    entry: "centrifuge_talk.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "centrifuge", source: .Path { path: "../.." }, caps: [] }]
+}

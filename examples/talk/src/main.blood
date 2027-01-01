@@ -1,0 +1,171 @@
+/// Prints what TLS and HTTP/1 connections in capture files said, whatever their ports. Every line
+/// has fields with a tab between: a name, which is mostly the one that Wireshark has, then the
+/// source and target port of who said it, and the value.
+namespace centrifuge_talk
+
+const CONNECTIONS: u64 = 256
+const LIMITS: centrifuge.StreamLimits = .{
+    connections: CONNECTIONS, buffers: 64, window: 1_048_576
+}
+
+/// What is known about a connection.
+struct Talk {
+    ports: [u16; 2] = [0; 2]
+    how: [centrifuge.Speech; 2] = [.TooFew; 2]
+    http: centrifuge.Http
+    tls: Vec<centrifuge.Tls>
+    /// Length and CRC of the body so far.
+    length: [u64; 2] = [0; 2]
+    sum: [u32; 2] = [0; 2]
+}
+
+struct State {
+    tube: centrifuge.Tube
+    fragments: centrifuge.Fragments
+    streams: centrifuge.Streams
+    talks: Vec<Talk>
+    out: std.bytes.Bytes
+}
+
+fn Talk.new() -> Talk {
+    Talk { http: centrifuge.Http.new(), tls: [centrifuge.Tls.new(), centrifuge.Tls.new()] }
+}
+
+pub fn main()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, centrifuge.Fault }
+{
+    for path in std.os.args() {
+        let file = std.sys.Fs.read(path)?
+        // The key only has to be secret if somebody can send traffic while this runs.
+        let s = State {
+            tube: centrifuge.Tube.new(), fragments: centrifuge.Fragments.new(.{})
+            streams: centrifuge.Streams.new(LIMITS, [0; 16])
+            talks: [Talk.new() for _ in 0..CONNECTIONS], out: std.bytes.Bytes.new()
+        }
+        s.out.push_str("file\t$path\n")
+        let c = centrifuge.Capture.open(file)?
+        while c.next(file)? is .Some(f) {
+            s.frame(file[f.at..f.end], f)
+            if s.out.len() > 1_048_576 { std.sys.Stdio.write_out(s.out)?; s.out.clear() }
+        }
+        std.sys.Stdio.write_out(s.out)?
+    }
+}
+
+fn State.frame(mut s: State, b: [u8], f: centrifuge.Frame) {
+    centrifuge.spin(b, f.wire, centrifuge.Link.of(f.link), mut s.tube)
+    match s.fragments.add(b, s.tube, f.time) {
+        .Unbroken => s.feed(b)
+        .Packet => {
+            let whole = s.fragments.packet().to_vec()
+            s.fragments.spin(mut s.tube)
+            s.feed(whole)
+        }
+        _ => {}
+    }
+}
+
+fn State.feed(mut s: State, b: [u8]) {
+    let .Turn(t) = s.streams.add(b, s.tube) else { return }
+    if t.opened {
+        s.talks[t.flow] = Talk.new()
+        let .Some(l) = s.tube.find(.Tcp) else { return }
+        s.talks[t.flow].ports[t.side] = std.bytes.load_u16_be(b, l.at)
+        s.talks[t.flow].ports[1 - t.side] = std.bytes.load_u16_be(b, l.at + 2)
+    }
+    for side in 0..2 {
+        if s.streams.hole(t.flow, side) is .Some(_) {
+            s.say(t.flow, side, "hole", "")
+            s.talks[t.flow].how[side] = .Other
+            s.streams.skip(t.flow, side)
+        }
+        // Each step uses bytes or changes the state, so this ends.
+        while s.go_on(t.flow, side) {}
+    }
+}
+
+fn State.say(mut s: State, flow: u64, side: u64, name: str, value: str) {
+    let p = s.talks[flow].ports
+    s.out.push_str("$name\t${p[side]}\t${p[1 - side]}\t$value\n")
+}
+
+/// Takes one step with the bytes that are ready, and says whether there may be another.
+fn State.go_on(mut s: State, flow: u64, side: u64) -> bool {
+    let b = s.streams.ready(flow, side).to_vec()
+    match s.talks[flow].how[side] {
+        .TooFew => {
+            let how = centrifuge.speech(b)
+            s.talks[flow].how[side] = how
+            !(how is .TooFew)
+        }
+        .Other => { s.streams.consume(flow, side, b.len()); false }
+        .Tls => s.tls(flow, side, b) catch {
+            centrifuge.Fault { why, at } => s.give_up(flow, side, "$why $at")
+        }
+        .Http => s.http(flow, side, b) catch {
+            centrifuge.Fault { why, at } => s.give_up(flow, side, "$why $at")
+        }
+    }
+}
+
+fn State.give_up(mut s: State, flow: u64, side: u64, why: str) -> bool {
+    s.say(flow, side, "fault", why)
+    s.talks[flow].how[side] = .Other
+    true
+}
+
+fn State.http(
+    mut s: State, flow: u64, side: u64, b: [u8]
+) -> bool fails { centrifuge.Fault } {
+    let ended = s.streams.ended(flow, side)
+    let .Some(x) = s.talks[flow].http.next(side, b, ended)? else { return false }
+    match x.part {
+        .Head { from, to, unclear } => {
+            if unclear { s.say(flow, side, "unclear", "") }
+            s.head(flow, side, centrifuge.HttpHead.of(b[from..to])?)?
+        }
+        .Body { from, to } => {
+            s.talks[flow].length[side] += to - from
+            s.talks[flow].sum[side] = std.hash.crc32_from(s.talks[flow].sum[side], b[from..to])
+        }
+        .Fields { from, to } => {
+            let all = centrifuge.HttpFields.of(b[from..to])
+            while all.next()? is .Some(f) { s.say(flow, side, "trailer", text(f.name)) }
+        }
+        .End => {
+            s.say(flow, side, "body", "${s.talks[flow].length[side]} ${s.talks[flow].sum[side]}")
+            s.talks[flow].length[side] = 0
+            s.talks[flow].sum[side] = 0
+        }
+        .Other => { s.say(flow, side, "other", ""); s.talks[flow].how[side] = .TooFew }
+    }
+    s.streams.consume(flow, side, x.used)
+    true
+}
+
+fn State.head(
+    mut s: State, flow: u64, side: u64, h: centrifuge.HttpHead
+) fails { centrifuge.Fault } {
+    let version = "HTTP/${h.version / 10}.${h.version % 10}"
+    let line = "http.response.line"
+    if h.is_request() {
+        s.say(flow, side, "http.request.method", text(h.method()))
+        s.say(flow, side, "http.request.uri", text(h.target()))
+        s.say(flow, side, "http.request.version", version)
+        line = "http.request.line"
+    } else {
+        s.say(flow, side, "http.response.code", "${h.status}")
+        s.say(flow, side, "http.response.phrase", text(h.reason()))
+        s.say(flow, side, "http.response.version", version)
+    }
+    let all = h.fields()
+    while all.next()? is .Some(f) { s.say(flow, side, line, "${text(f.name)}: ${text(f.value)}") }
+}
+
+/// Bytes that are mostly letters, with a dot for all others.
+fn text(b: [u8]) -> str {
+    let out = ""
+    for c in b { if c >= ' ' && c < 127 { out.push_byte(c) } else { out.push(".") } }
+    out
+}
