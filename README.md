@@ -19,6 +19,17 @@ tube.stop()                                            // why there are no more 
 - **Exact about what is wrong.** A fault says where, and whether bytes are missing or a value can't be.
   A frame that the capture cut (`Cut`) isn't a broken one (`Bad`).
 
+## Add it
+
+```sh
+blood pkg add github:copyleftdev/centrifuge@v0.1.0
+```
+
+It was made with Blood 0.0.28. Blood is young and its cryptography is unaudited, and so is this. Names
+may still change before 1.0.
+
+## How to read a header
+
 Names mean the same everywhere:
 
 - `X.of(bytes)` reads a header and checks that all of it is there. Then its fields can't fail.
@@ -177,10 +188,18 @@ message and holds all of it. QUIC's drafts before version 1 are only recognised.
 
 tshark can't read 14 of the files at all, so those weren't compared.
 
+To run it again: `blood test` runs the tests, and `blood test --seeds 1000` more of the random ones.
+The scripts in `spec/` need Python 3, and all that ask tshark or record traffic need Docker.
+`spec/Dockerfile` has the images, and each script says at its top how to start it. The captures are in
+`tests/` of [tcpdump](https://github.com/the-tcpdump-group/tcpdump) at commit `e78fd37cfe9d`. The DNS
+messages and the 2,423 frames for the speed aren't included.
+
 ## Use from the command line
 
 `examples/spin` prints every field of a capture file, under the names that Wireshark has for them.
 `examples/follow` prints what its TCP connections and fragmented packets carried.
 `examples/talk` prints the TLS handshakes and HTTP messages in them.
 
-MIT or Apache-2.0.
+## Licence
+
+MIT or Apache-2.0, at your choice.

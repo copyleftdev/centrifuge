@@ -1,0 +1,8 @@
+name: albumin
+on:
+  pull_request:
+  push: { branches: [main], tags: ["v*"] }
+permissions: {}
+jobs:
+  crossmatch:
+    uses: copyleftdev/albumin/.github/workflows/crossmatch.yml@8c4e7532736bdf2444e3b6413b518afbb93aa100
