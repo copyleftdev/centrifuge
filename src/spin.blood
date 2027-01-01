@@ -28,6 +28,7 @@ pub enum Kind {
     Dhcp
     Dhcpv6
     Ntp
+    Quic
     Mpls
     Gre
     Vxlan
@@ -219,7 +220,7 @@ priv fn step(frame: [u8], mut l: Layer) -> Next fails { Fault } {
             l = copy
             next
         }
-        .Igmp | .Sctp | .Dhcp | .Dhcpv6 | .Ntp => {
+        .Igmp | .Sctp | .Dhcp | .Dhcpv6 | .Ntp | .Quic => {
             let copy = l
             let next = step_rare(b, mut copy)?
             l = copy
@@ -398,7 +399,10 @@ priv fn step_transport(b: [u8], mut l: Layer) -> Next fails { Fault } {
             if u.length() != 0 { l.limit(u.length().to_u64()) }
             if l.body == l.end && !l.cut { return halt(.End) }
             if is_dns(u.source()) || is_dns(u.target()) { return go(.Dns) }
-            by_port(u.source(), u.target())
+            let next = by_port(u.source(), u.target())
+            let data = b[UDP_SIZE..]
+            if next.kind is .Quic && !may_be_quic(data) { return halt(.Data) }
+            if next.why == .Data && quic_starts(data) { go(.Quic) } else { next }
         }
         _ => {
             let _ = Icmp.of(b)?
@@ -425,10 +429,12 @@ priv fn by_port(source: u16, target: u16) -> Next {
         67 | 68 => go(.Dhcp)
         123 => go(.Ntp)
         546 | 547 => go(.Dhcpv6)
+        443 => go(.Quic)
         _ => match source {
             67 | 68 => go(.Dhcp)
             123 => go(.Ntp)
             546 | 547 => go(.Dhcpv6)
+            443 => go(.Quic)
             _ => halt(.Data)
         }
     }
@@ -469,9 +475,23 @@ priv fn step_rare(b: [u8], mut l: Layer) -> Next fails { Fault } {
     if l.kind is .Dhcp { let _ = Dhcp.of(b)?; l.body += DHCP_SIZE; return halt(.End) }
     if l.kind is .Dhcpv6 { l.body += Dhcpv6.of(b)?.fixed_size(); return halt(.End) }
     if l.kind is .Ntp { l.body += Ntp.of(b)?.fixed_size(); return halt(.End) }
+    if l.kind is .Quic { return step_quic(b, mut l)? }
     let _ = Sctp.of(b)?
     l.body += SCTP_SIZE
     halt(if l.body == l.end && !l.cut { .End } else { .Data })
+}
+
+/// Google's older versions have other headers, and port 443 may be used by something else.
+priv fn may_be_quic(b: [u8]) -> bool {
+    b.len() > 0 && b[0] & 0xc0 != 0 && !(b.len() > 1 && b[0] >= 0x80 && b[1] == 'Q')
+}
+
+/// Its packets go on to the end, one after the other. The body starts behind what can be read of
+/// the first.
+priv fn step_quic(b: [u8], mut l: Layer) -> Next fails { Fault } {
+    let p = QuicPacket.of(b)?
+    l.body += p.size - p.data.len()
+    halt(.End)
 }
 
 /// What is below an MPLS stack is only known to those who agreed on the label. Two labels say it,

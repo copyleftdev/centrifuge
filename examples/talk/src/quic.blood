@@ -1,0 +1,196 @@
+/// What the two ends of a QUIC connection say before it is encrypted.
+namespace centrifuge_talk
+
+/// The two ends of a connection over UDP, each with its address and port.
+struct Pair {
+    client: Vec<u8>
+    server: Vec<u8>
+    /// Which entry of `talks` it has.
+    flow: u64
+    quic: centrifuge.Quic
+}
+
+/// The addresses and ports of a datagram, those of its source first, and where its data is.
+fn State.ends(s: State, b: [u8]) -> Option<(Vec<u8>, Vec<u8>, u64, u64)> {
+    let (source, target): (Vec<u8>, Vec<u8>) = ([], [])
+    for i in 0..s.tube.len() {
+        let l = s.tube.layer(i)
+        if l.kind is .Ipv4 || l.kind is .Ipv6 {
+            let (at, size): (u64, u64) = if l.kind is .Ipv4 { (12, 4) } else { (8, 16) }
+            source = b[l.at + at..l.at + at + size].to_vec()
+            target = b[l.at + at + size..l.at + at + 2 * size].to_vec()
+        }
+        if l.kind is .Udp {
+            if s.tube.check(b, i) is .Bad { return .None }
+            source.push_bytes(b[l.at..l.at + 2])
+            target.push_bytes(b[l.at + 2..l.at + 4])
+            return .Some((source, target, l.body, l.end))
+        }
+    }
+    .None
+}
+
+fn State.datagram(mut s: State, b: [u8]) {
+    let .Some((source, target, from, to)) = s.ends(b) else { return }
+    let data = b[from..to]
+    let (at, side): (u64, u64) = (s.pairs.len(), 0)
+    for k in 0..s.pairs.len() {
+        let p = s.pairs.get_view(k) ?? break
+        if p.client.eq(source) && p.server.eq(target) { at = k }
+        if p.client.eq(target) && p.server.eq(source) { at = k; side = 1 }
+    }
+    if at == s.pairs.len() {
+        if s.tube.find(.Quic) is .None { return }
+        let talk = Talk.new()
+        talk.ports = [
+            std.bytes.load_u16_be(source, source.len() - 2)
+            std.bytes.load_u16_be(target, target.len() - 2)
+        ]
+        s.talks.push(talk)
+        let flow = s.talks.len() - 1
+        s.pairs.push(Pair { client: source, server: target, flow, quic: centrifuge.Quic.new() })
+    }
+    s.quic(at, side, data) catch {
+        centrifuge.Fault { why, at: place } => {
+            let _ = s.give_up(s.pairs[at].flow, side, "$why $place")
+        }
+    }
+}
+
+fn State.quic(
+    mut s: State, pair: u64, side: u64, data: [u8]
+) fails { centrifuge.Fault } {
+    let (at, flow): (u64, u64) = (0, s.pairs[pair].flow)
+    while true {
+        let known = s.pairs[pair].quic.target_size(side)
+        let .Some(x) = s.pairs[pair].quic.next(side, data[at..])? else { return }
+        if x.used > 0 && !(x.part is .Rest) {
+            s.quic_head(flow, side, centrifuge.QuicPacket.of(data[at..], known)?)
+        }
+        at += x.used
+        match x.part {
+            .Message(kind) => {
+                let m = s.pairs[pair].quic.message(side).to_vec()
+                s.say(flow, side, "tls.handshake.type", "$kind")
+                s.say(flow, side, "tls.handshake.length", "${m.len()}")
+                if kind == 1 { s.client(flow, side, m)? }
+                if kind == 2 { s.server(flow, side, m)? }
+                if s.pairs[pair].quic.conflict(side) { s.say(flow, side, "conflict", "") }
+            }
+            .Opened(number) => {
+                s.say(flow, side, "quic.packet_number", "$number")
+                s.quic_frames(flow, side, s.pairs[pair].quic.frames())?
+            }
+            .Retry { taken } => s.say(flow, side, if taken { "taken" } else { "ignored" }, "")
+            .Hidden(.Initial) => s.say(flow, side, "not opened", "")
+            _ => {}
+        }
+    }
+}
+
+fn State.quic_head(mut s: State, flow: u64, side: u64, p: centrifuge.QuicPacket) {
+    s.say(flow, side, "quic.header_form", if p.kind is .Short { "0" } else { "1" })
+    if p.target.len() > 0 { s.say(flow, side, "quic.dcid", hex(p.target)) }
+    if p.kind is .Short { return }
+    s.say(flow, side, "quic.version", hex_number(p.version.to_u64(), 8))
+    if p.source.len() > 0 { s.say(flow, side, "quic.scid", hex(p.source)) }
+    match p.kind {
+        .Initial => {
+            s.say(flow, side, "quic.token_length", "${p.token.len()}")
+            if p.token.len() > 0 { s.say(flow, side, "quic.token", hex(p.token)) }
+        }
+        .Retry => {
+            s.say(flow, side, "quic.retry_token", hex(p.token))
+            s.say(flow, side, "quic.retry_integrity_tag", hex(p.data))
+        }
+        .Versions => {
+            for i in 0..p.data.len() / 4 {
+                let v = std.bytes.load_u32_be(p.data, 4 * i).to_u64()
+                s.say(flow, side, "quic.supported_version", hex_number(v, 8))
+            }
+        }
+        _ => {}
+    }
+    if p.kind is .Initial || p.kind is .Early || p.kind is .Handshake {
+        s.say(flow, side, "quic.length", "${p.data.len()}")
+    }
+}
+
+fn State.quic_frames(
+    mut s: State, flow: u64, side: u64, f: centrifuge.QuicFrames
+) fails { centrifuge.Fault } {
+    let all = f
+    while all.next()? is .Some(x) {
+        match x {
+            .Padding(n) => s.say(flow, side, "quic.padding_length", "$n")
+            .Ping => s.say(flow, side, "ping", "")
+            .Ack { largest, delay, ranges, marks } => {
+                s.say(flow, side, "quic.ack.largest_acknowledged", "$largest")
+                s.say(flow, side, "quic.ack.ack_delay", "$delay")
+                let (list, count, below): (centrifuge.QuicRanges, u64, u64) = (ranges, 0, 0)
+                while list.next() is .Some(r) {
+                    if count == 0 {
+                        s.say(flow, side, "quic.ack.first_ack_range", "${r.1 - r.0}")
+                    } else {
+                        s.say(flow, side, "quic.ack.gap", "${below - r.1 - 2}")
+                        s.say(flow, side, "quic.ack.ack_range", "${r.1 - r.0}")
+                    }
+                    below = r.0
+                    count += 1
+                }
+                s.say(flow, side, "quic.ack.ack_range_count", "${count - 1}")
+                if marks is .Some(m) {
+                    s.say(flow, side, "quic.ack.ect0_count", "${m.ect0}")
+                    s.say(flow, side, "quic.ack.ect1_count", "${m.ect1}")
+                    s.say(flow, side, "quic.ack.ecn_ce_count", "${m.congested}")
+                }
+            }
+            .Crypto { offset, data } => {
+                s.say(flow, side, "quic.crypto.offset", "$offset")
+                s.say(flow, side, "quic.crypto.length", "${data.len()}")
+            }
+            .Close { code, frame, reason } => {
+                s.say(flow, side, "quic.cc.error_code", "$code")
+                s.say(flow, side, "quic.cc.frame_type", "$frame")
+                s.say(flow, side, "quic.cc.reason_phrase.length", "${reason.len()}")
+            }
+        }
+    }
+}
+
+fn State.quic_parameters(
+    mut s: State, flow: u64, side: u64, x: centrifuge.QuicParameters
+) fails { centrifuge.Fault } {
+    let all = x
+    while all.next()? is .Some(p) {
+        s.say(flow, side, "tls.quic.parameter.type", "${p.kind}")
+        s.say(flow, side, "tls.quic.parameter.length", "${p.data.len()}")
+        if p.data.len() > 0 { s.say(flow, side, "tls.quic.parameter.value", hex(p.data)) }
+        match p.read()? {
+            .Number(n) => {
+                let name = match p.kind {
+                    1 => "max_idle_timeout", 3 => "max_udp_payload_size"
+                    4 => "initial_max_data", 5 => "initial_max_stream_data_bidi_local"
+                    6 => "initial_max_stream_data_bidi_remote"
+                    7 => "initial_max_stream_data_uni", 8 => "initial_max_streams_bidi"
+                    9 => "initial_max_streams_uni", 10 => "ack_delay_exponent"
+                    11 => "max_ack_delay", 14 => "active_connection_id_limit"
+                    _ => "max_datagram_frame_size"
+                }
+                s.say(flow, side, "tls.quic.parameter.$name", "$n")
+            }
+            .Source(b) => if b.len() > 0 {
+                s.say(flow, side, "tls.quic.parameter.initial_source_connection_id", hex(b))
+            }
+            .Versions { chosen, all: others } => {
+                let text = hex_number(chosen.to_u64(), 8)
+                s.say(flow, side, "tls.quic.parameter.vi.chosen_version", text)
+                for i in 0..others.len() / 4 {
+                    let v = std.bytes.load_u32_be(others, 4 * i).to_u64()
+                    s.say(flow, side, "tls.quic.parameter.vi.other_version", hex_number(v, 8))
+                }
+            }
+            .Mark | .Other => {}
+        }
+    }
+}

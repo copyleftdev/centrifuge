@@ -125,6 +125,8 @@ pub enum TlsExtensionData {
     Key(TlsKey)
     /// The server wants a key for this group, and the client to start again.
     Group(u16)
+    /// Only in the hello of a client that speaks QUIC.
+    Quic(QuicParameters)
     Other
 }
 
@@ -151,6 +153,7 @@ pub fn TlsExtension.read(x: TlsExtension) -> TlsExtensionData fails { Fault } {
             .Key(TlsKey { group: std.bytes.load_u16_be(b, 0), key: b[4..] })
         }
         51 => { whole(b, 2)?; .Keys(TlsKeys { raw: b }) }
+        57 if !x.server => .Quic(QuicParameters.of(b))
         _ => .Other
     }
 }

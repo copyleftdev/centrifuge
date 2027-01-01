@@ -1,0 +1,43 @@
+/// The fields of QUIC that are in sight without any key.
+namespace centrifuge_spin
+
+fn show_quic(mut out: std.bytes.Bytes, b: [u8]) fails { centrifuge.Fault } {
+    let at: u64 = 0
+    while at < b.len() && b[at] & 0xc0 != 0 {
+        let p = centrifuge.QuicPacket.of(b[at..])?
+        at += p.size
+        let long = !(p.kind is .Short)
+        put(mut out, "quic.packet_length", p.size)
+        put(mut out, "quic.header_form", if long { 1 } else { 0 })
+        // In the others it means nothing, or tshark doesn't show it.
+        if p.version != 0 && !(p.kind is .Retry) && !(p.kind is .Other) || !long {
+            put_flag(mut out, "quic.fixed_bit", p.fixed())
+        }
+        if p.spin() is .Some(on) { put_flag(mut out, "quic.spin_bit", on) }
+        if !long { return }
+        put_hex(mut out, "quic.version", p.version.to_u64(), 8)
+        put(mut out, "quic.dcil", p.target.len())
+        put(mut out, "quic.scil", p.source.len())
+        if p.target.len() > 0 { put_bytes(mut out, "quic.dcid", p.target) }
+        if p.source.len() > 0 { put_bytes(mut out, "quic.scid", p.source) }
+        match p.kind {
+            .Initial => {
+                put(mut out, "quic.token_length", p.token.len())
+                if p.token.len() > 0 { put_bytes(mut out, "quic.token", p.token) }
+                put(mut out, "quic.length", p.data.len())
+            }
+            .Early | .Handshake => put(mut out, "quic.length", p.data.len())
+            .Retry => {
+                put_bytes(mut out, "quic.retry_token", p.token)
+                put_bytes(mut out, "quic.retry_integrity_tag", p.data)
+            }
+            .Versions => {
+                for i in 0..p.data.len() / 4 {
+                    let v = std.bytes.load_u32_be(p.data, 4 * i)
+                    put_hex(mut out, "quic.supported_version", v.to_u64(), 8)
+                }
+            }
+            .Short | .Other => {}
+        }
+    }
+}

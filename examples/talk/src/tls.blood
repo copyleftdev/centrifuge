@@ -105,6 +105,7 @@ fn State.extensions(
             .Group(g) => {
                 s.say(flow, side, "tls.handshake.extensions_key_share_selected_group", "$g")
             }
+            .Quic(p) => s.quic_parameters(flow, side, p)?
             .Other => {}
         }
     }

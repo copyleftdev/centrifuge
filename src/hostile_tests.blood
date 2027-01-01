@@ -11,6 +11,7 @@ struct Tally {
     inside: u64 = 0
     chunks: u64 = 0
     options: u64 = 0
+    packets: u64 = 0
 }
 
 /// A generator of numbers that are the same for the same seed (SplitMix64).
@@ -174,7 +175,7 @@ fn message_over_ip(mut d: Dice) -> Vec<u8> {
 /// A message of DHCP, DHCPv6 or NTP, with many of the options that have a form.
 fn message_over_udp(mut d: Dice) -> Vec<u8> {
     let b: Vec<u8> = []
-    let port = [67u64, 547, 123][d.below(3)]
+    let port = [67u64, 547, 123, 443][d.below(4)]
     match port {
         67 => {
             noise(mut b, mut d, 236)
@@ -195,6 +196,16 @@ fn message_over_udp(mut d: Dice) -> Vec<u8> {
                 put16(mut b, size)
                 fill(mut b, mut d, size)
             }
+        }
+        443 => {
+            b.push_bytes([(0xc0 | d.roll() & 0x7f).to_u8(), 0, 0, 0, d.below(2).to_u8()])
+            for _ in 0..2 {
+                let size = d.below(21)
+                b.push(size.to_u8())
+                noise(mut b, mut d, size)
+            }
+            b.push_bytes([0, 20 + d.below(30).to_u8()])
+            noise(mut b, mut d, 50)
         }
         _ => {
             b.push((0x18 + 8 * d.below(3) + d.below(8)).to_u8())
@@ -352,6 +363,15 @@ fn read_all(
         }
         .Dhcp => read_dhcp(centrifuge.Dhcp.of(l.of(b))?, mut n)?
         .Dhcpv6 => read_dhcpv6(centrifuge.Dhcpv6.of(l.of(b))?, mut n)?
+        .Quic => {
+            let (data, at): ([u8], u64) = (l.of(b), 0)
+            while at < data.len() {
+                let p = centrifuge.QuicPacket.of(data[at..])?
+                assert p.size > 0
+                at += p.size
+                n.packets += 1
+            }
+        }
         .Ntp => read_ntp(centrifuge.Ntp.of(l.of(b))?, mut n)?
         .Sctp => read_chunks(centrifuge.Sctp.of(l.of(b))?, mut n)?
         .Geneve => {
@@ -430,7 +450,7 @@ test "damaged frames: layers nest, all can be read, and nothing is allocated" (s
     // have few of a kind by chance.
     assert deep > ROUNDS / 20 && dns > ROUNDS / 200 && bad > ROUNDS / 200
     assert n.inside > ROUNDS / 4 && n.chunks > ROUNDS / 200
-    assert n.options > ROUNDS / 20
+    assert n.options > ROUNDS / 20 && n.packets > ROUNDS / 100
     assert n.read > ROUNDS / 4 && n.faults > ROUNDS / 20
 }
 

@@ -28,6 +28,7 @@ struct State {
     fragments: centrifuge.Fragments
     streams: centrifuge.Streams
     talks: Vec<Talk>
+    pairs: Vec<Pair>
     out: std.bytes.Bytes
 }
 
@@ -48,7 +49,7 @@ pub fn main()
         let s = State {
             tube: centrifuge.Tube.new(), fragments: centrifuge.Fragments.new(.{})
             streams: centrifuge.Streams.new(LIMITS, [0; 16])
-            talks: [Talk.new() for _ in 0..CONNECTIONS], out: std.bytes.Bytes.new()
+            talks: [Talk.new() for _ in 0..CONNECTIONS], pairs: [], out: std.bytes.Bytes.new()
         }
         s.out.push_str("file\t$path\n")
         let c = centrifuge.Capture.open(file)?
@@ -74,6 +75,7 @@ fn State.frame(mut s: State, b: [u8], f: centrifuge.Frame) {
 }
 
 fn State.feed(mut s: State, b: [u8]) {
+    if s.tube.find(.Udp) is .Some(_) { return s.datagram(b) }
     let .Turn(t) = s.streams.add(b, s.tube) else { return }
     if t.opened {
         s.talks[t.flow] = Talk.new()

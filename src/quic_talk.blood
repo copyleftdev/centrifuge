@@ -1,0 +1,289 @@
+/// A QUIC connection as an observer sees it, up to where it gets secret: both hellos, and who is
+/// who.
+namespace centrifuge
+
+/// Takes the datagrams between two addresses with their ports. Connections that follow each other
+/// there are told apart. All memory is taken once.
+pub struct Quic {
+    priv limit: u64
+    priv longest: u64
+    /// Which side is the client, once one of its packets was opened.
+    priv client: Option<u64> = .None
+    priv version: u32 = 0
+    /// The keys come from this name.
+    priv name: QuicName = QuicName {}
+    priv keys: [QuicKeys; 2] = [QuicKeys {}; 2]
+    /// The name before a retry. Packets to it may still come late.
+    priv before: Option<QuicName> = .None
+    /// How long the name of each side is, which short packets to it don't say.
+    priv names: [Option<u64>; 2] = [.None; 2]
+    /// The number after the highest so far.
+    priv number: [u64; 2] = [0; 2]
+    priv head: std.bytes.Bytes
+    priv plain: std.bytes.Bytes
+    priv hands: Vec<QuicHand>
+}
+
+@derive(Copy)
+struct QuicName { bytes: [u8; 20] = [0; 20], size: u64 = 0 }
+
+fn quic_name(b: [u8]) -> QuicName requires b.len() <= 20 {
+    let n = QuicName { size: b.len() }
+    for i in 0..b.len() { n.bytes[i] = b[i] }
+    n
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct QuicStep {
+    /// How many bytes of the datagram to take away before the next call. It can be 0.
+    pub used: u64
+    pub part: QuicPart
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum QuicPart {
+    /// A whole message of the handshake, of this kind. `Quic.message` has it until the next call.
+    Message(u8)
+    /// A packet with this number was opened, and `Quic.frames` has what is in it.
+    Opened(u64)
+    /// A packet whose keys are secret, or one that is damaged or forged.
+    Hidden(QuicKind)
+    /// If it is the first answer, and proves that its sender saw the client, the client takes it
+    /// and the keys change. It ignores all others.
+    Retry { taken: bool }
+    Versions
+    /// Bytes behind the last packet that aren't one.
+    Rest
+}
+
+/// Both limits are in bytes. `hello` is for all that each side says in its first packets, and
+/// `datagram` for a packet that can be opened. Longer ones are a fault.
+pub fn Quic.new(hello: u64 = 16_384, datagram: u64 = 2_048) -> Quic
+    requires hello >= 1_024 && hello <= 16_777_216 && datagram >= 1_200 && datagram <= 65_535
+{
+    Quic {
+        limit: hello, longest: datagram, head: std.bytes.Bytes.with_capacity(datagram + 32)
+        plain: std.bytes.Bytes.with_capacity(datagram)
+        hands: [QuicHand.new(hello), QuicHand.new(hello)]
+    }
+}
+
+/// The side that started, if one of its first packets was seen.
+pub fn Quic.client(q: Quic) -> Option<u64> { q.client }
+/// How long the name is in packets that this side sends. `QuicPacket.of` needs it for short ones.
+/// It is from the handshake. Names that are given out later are secret, and could have another
+/// length.
+pub fn Quic.target_size(q: Quic, side: u64) -> Option<u64> requires side < 2 { q.names[1 - side] }
+/// What the last message of this side says, without its kind and length.
+pub fn Quic.message(q: Quic, side: u64) -> [u8] requires side < 2 {
+    let h = q.hands.get_view(side)
+    match h { .Some(x) => x.bytes[x.start..x.end], .None => [] }
+}
+pub fn Quic.frames(q: Quic) -> QuicFrames { QuicFrames.of(q.plain) }
+/// This side said different things in the same place, which hides one of them from an observer.
+pub fn Quic.conflict(q: Quic, side: u64) -> bool requires side < 2 { q.hands[side].conflict }
+
+/// Goes on with the bytes of a datagram that weren't used yet. It has nothing once all are used,
+/// and no message is left.
+pub fn Quic.next(mut q: Quic, side: u64, b: [u8]) -> Option<QuicStep> fails { Fault }
+    requires side < 2
+{
+    if q.hands[side].take()? is .Some(kind) {
+        return .Some(QuicStep { used: 0, part: .Message(kind) })
+    }
+    if b.len() == 0 { return .None }
+    // Some programs fill up datagrams with zeros behind the packets.
+    if b[0] & 0xc0 == 0 { return .Some(QuicStep { used: b.len(), part: .Rest }) }
+    let p = QuicPacket.of(b, q.target_size(side))?
+    let part: QuicPart = match p.kind {
+        .Initial => q.open(side, b, p)?
+        .Retry => .Retry { taken: q.retry(side, b, p) }
+        .Versions => .Versions
+        kind => .Hidden(kind)
+    }
+    if p.kind is .Handshake || part is .Opened(_) { q.names[side] = .Some(p.source.len()) }
+    .Some(QuicStep { used: p.size, part })
+}
+
+/// Tries the keys that fit, the most likely first. Only the right ones open a packet.
+priv fn Quic.open(
+    mut q: Quic, side: u64, b: [u8], p: QuicPacket
+) -> QuicPart fails { Fault } {
+    // The sample for the mask starts where a number of 4 bytes would end.
+    if p.data.len() < 4 + QUIC_TAG { return .Hidden(.Initial) }
+    if p.size > q.longest { fail Fault { why: .Large, at: 0 } }
+    let size = p.size
+    let data_at = size - p.data.len()
+    if q.client is .Some(client) {
+        let server = side != client
+        let at: u64 = if server { 1 } else { 0 }
+        // A server may choose another version, with keys from the same name.
+        let n = q.name
+        let keys = if p.version == q.version { q.keys[at] } else {
+            quic_keys(p.version, n.bytes[..n.size], server)
+        }
+        if q.unlock(b[..size], data_at, keys, q.number[side]) is .Some(number) {
+            return q.opened(side, number, data_at)?
+        }
+        if q.before is .Some(old) {
+            let late = quic_keys(p.version, old.bytes[..old.size], server)
+            if q.unlock(b[..size], data_at, late, q.number[side]) is .Some(number) {
+                return q.opened(side, number, data_at)?
+            }
+        }
+    }
+    let fresh = quic_keys(p.version, p.target, false)
+    let .Some(number) = q.unlock(b[..size], data_at, fresh, 0) else { return .Hidden(.Initial) }
+    // The retry that the client took may be another than the one that was seen first.
+    if q.before.is_some() && q.client == .Some(side) && q.number[1 - side] == 0
+        && p.token.len() > 0 && p.version == q.version
+    {
+        q.rename(p.target)
+    } else { q.begin(side, p.version, quic_name(p.target), fresh) }
+    q.opened(side, number, data_at)?
+}
+
+/// A connection starts.
+priv fn Quic.begin(mut q: Quic, side: u64, version: u32, name: QuicName, keys: QuicKeys) {
+    q.client = .Some(side)
+    q.version = version
+    q.name = name
+    q.keys = [keys, quic_keys(version, name.bytes[..name.size], true)]
+    q.before = .None
+    q.names = [.None; 2]
+    q.number = [0; 2]
+    for i in 0..2 { q.hands[i].clear() }
+}
+
+/// Takes the mask away, and opens what is under it into `plain`. The number is the one that fits
+/// best to `expected`.
+priv fn Quic.unlock(
+    mut q: Quic, b: [u8], data_at: u64, keys: QuicKeys, expected: u64
+) -> Option<u64> {
+    let mask = quic_mask(keys, b[data_at + 4..data_at + 4 + QUIC_TAG])
+    let first = b[0] ^ (mask[0] & 15)
+    let size = (first & 3).to_u64() + 1
+    q.head.clear()
+    q.head.push_byte(first)
+    q.head.push_bytes(b[1..data_at])
+    let low: u64 = 0
+    for i in 0..size {
+        let x = b[data_at + i] ^ mask[1 + i]
+        q.head.push_byte(x)
+        low = low << 8 | x.to_u64()
+    }
+    let number = quic_number(expected, low, 8 * size)
+    let sealed = b[data_at + size..]
+    q.plain.clear()
+    let r = try std.crypto.aes_gcm_open(
+        keys.key, quic_nonce(keys, number), q.head, sealed, mut q.plain
+    )
+    if r.is_ok() { .Some(number) } else { .None }
+}
+
+/// The whole number of which only the lowest bits are sent (RFC 9000, A.3).
+fn quic_number(expected: u64, low: u64, bits: u64) -> u64 requires bits <= 32 {
+    let window: u64 = 1 << bits
+    let near = expected - expected % window + low
+    if near + window / 2 <= expected && near < (1 << 62) - window { return near + window }
+    if near > expected + window / 2 && near >= window { return near - window }
+    near
+}
+
+/// Reads the frames, and keeps what belongs to the handshake. Opening doesn't move any byte, so
+/// faults have their place in the datagram.
+priv fn Quic.opened(
+    mut q: Quic, side: u64, number: u64, data_at: u64
+) -> QuicPart fails { Fault } {
+    q.number[side] = std.num.max(q.number[side], number + 1)
+    let from = q.head.len()
+    assert from > data_at
+    // These two bits are 0 under the mask (RFC 9000, 17.2).
+    if q.head.byte(0) & 12 != 0 { fail Fault { why: .Value, at: 0 } }
+    let f = QuicFrames.of(q.plain)
+    if q.plain.len() == 0 { fail Fault { why: .Short, at: from } }
+    for _ in 0..q.plain.len() {
+        let at = from + f.at
+        let next = f.next() catch { Fault { why, at: i } => fail Fault { why, at: from + i } }
+        match next {
+            .Some(.Crypto { offset, data }) => {
+                if offset + data.len() > q.limit { fail Fault { why: .Large, at } }
+                q.hands[side].keep(offset, data)
+            }
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    .Opened(number)
+}
+
+/// A client takes one retry, and only as the first answer.
+priv fn Quic.retry(mut q: Quic, side: u64, b: [u8], p: QuicPacket) -> bool {
+    if q.client.is_none() || q.before.is_some() || p.version != q.version { return false }
+    // This is the client itself, or a server that has answered.
+    if q.number[side] > 0 { return false }
+    if b.len() > q.longest { return false }
+    let n = q.name
+    if !quic_retry_proven(b, p.version, n.bytes[..n.size], mut q.head) { return false }
+    q.before = .Some(n)
+    q.rename(p.source)
+    true
+}
+
+/// The same connection goes on with the keys from another name.
+priv fn Quic.rename(mut q: Quic, name: [u8]) {
+    q.name = quic_name(name)
+    for i in 0..2 { q.keys[i] = quic_keys(q.version, name, i == 1) }
+}
+
+/// What one side says in the handshake, put together from pieces that come in any order.
+struct QuicHand {
+    bytes: Vec<u8>
+    /// 1 for each byte that came.
+    have: Vec<u8>
+    /// All before this came.
+    ready: u64 = 0
+    /// All before this was given out.
+    given: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    conflict: bool = false
+}
+
+fn QuicHand.new(limit: u64) -> QuicHand {
+    QuicHand { bytes: Vec.filled(limit, 0), have: Vec.filled(limit, 0) }
+}
+
+fn QuicHand.clear(mut h: QuicHand) {
+    for i in 0..h.have.len() { h.have[i] = 0 }
+    h.ready = 0
+    h.given = 0
+    h.start = 0
+    h.end = 0
+    h.conflict = false
+}
+
+/// The first that came for a place stays.
+fn QuicHand.keep(mut h: QuicHand, offset: u64, data: [u8]) {
+    for i in 0..data.len() {
+        let at = offset + i
+        if h.have[at] == 0 {
+            h.have[at] = 1
+            h.bytes[at] = data[i]
+        } else if h.bytes[at] != data[i] { h.conflict = true }
+    }
+    while h.ready < h.have.len() && h.have[h.ready] == 1 { h.ready += 1 }
+}
+
+/// The kind of the next message, if it is whole.
+fn QuicHand.take(mut h: QuicHand) -> Option<u8> fails { Fault } {
+    let at = h.given
+    if h.ready - at < 4 { return .None }
+    let end = at + 4 + std.bytes.load_u24_be(h.bytes, at + 1).to_u64()
+    if end > h.bytes.len() { fail Fault { why: .Large, at: 0 } }
+    if h.ready < end { return .None }
+    h.start = at + 4
+    h.end = end
+    h.given = end
+    .Some(h.bytes[at])
+}

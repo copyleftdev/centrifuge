@@ -1,0 +1,683 @@
+/// Tests of QUIC: the samples of the RFCs, and connections that are made up here.
+namespace centrifuge.quic_tests
+
+const NAME: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]
+const SERVER: [u8; 8] = [0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5]
+
+fn samples(version: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    if version == centrifuge.QUIC_1 {
+        return (
+            centrifuge.quic_examples_tests.client_1(), centrifuge.quic_examples_tests.server_1()
+            centrifuge.quic_examples_tests.retry_1()
+        )
+    }
+    (
+        centrifuge.quic_examples_tests.client_2(), centrifuge.quic_examples_tests.server_2()
+        centrifuge.quic_examples_tests.retry_2()
+    )
+}
+
+test "QUIC: AES has the answer of FIPS 197" {
+    let key: Vec<u8> = []
+    let block: Vec<u8> = []
+    for i in 0..16 { key.push(i.to_u8()); block.push(((i << 4) | i).to_u8()) }
+    let sealed = centrifuge.aes_block(centrifuge.aes_rounds(key), block)
+    assert sealed.eq([
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30
+        0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a
+    ])
+}
+
+test "QUIC: the samples of both versions are opened" {
+    for version in [centrifuge.QUIC_1, centrifuge.QUIC_2] {
+        let (client, server, _) = samples(version)
+        let q = centrifuge.Quic.new()
+        assert centrifuge.quic_starts(client) && !centrifuge.quic_starts(client[..1199])
+        let p = centrifuge.QuicPacket.of(client)?
+        assert p.kind is .Initial && p.version == version && p.size == 1200 && p.fixed()
+        assert p.target.eq(NAME) && p.source.is_empty() && p.token.is_empty() && p.spin().is_none()
+        assert q.next(0, client)? == .Some(centrifuge.QuicStep { used: 1200, part: .Opened(2) })
+        let f = q.frames()
+        let hello = centrifuge.quic_examples_tests.hello()
+        if f.next()? is .Some(.Crypto { offset, data }) {
+            assert offset == 0 && data.eq(hello[4..])
+        } else { assert false }
+        if f.next()? is .Some(.Padding(n)) { assert n == 1162 - 245 } else { assert false }
+        assert f.next()? is .None
+        assert q.next(0, [])? == .Some(centrifuge.QuicStep { used: 0, part: .Message(1) })
+        let h = centrifuge.TlsClientHello.of(q.message(0))?
+        if h.server()? is .Some(name) { assert name.eq(std.bytes.of_str("example.com")) }
+        assert q.next(0, [])? is .None && q.client() == .Some(0)
+        assert q.target_size(1) == .Some(0) && q.target_size(0).is_none()
+
+        assert q.next(1, server)? == .Some(centrifuge.QuicStep { used: 135, part: .Opened(1) })
+        let g = q.frames()
+        if g.next()? is .Some(.Ack { largest, delay, ranges, marks }) {
+            let r = ranges
+            assert largest == 0 && delay == 0 && marks.is_none()
+            assert r.next() == .Some((0, 0)) && r.next().is_none()
+        } else { assert false }
+        assert q.next(1, [])? == .Some(centrifuge.QuicStep { used: 0, part: .Message(2) })
+        assert centrifuge.TlsServerHello.of(q.message(1))?.chosen()? == 0x0304
+        assert q.target_size(0) == .Some(8)
+    }
+}
+
+test "QUIC: the hello has the parameters of the client" {
+    let h = centrifuge.TlsClientHello.of(centrifuge.quic_examples_tests.hello()[8..])?
+    let all = h.extensions
+    let (numbers, names): (u64, u64) = (0, 0)
+    while all.next()? is .Some(e) {
+        let .Quic(p) = e.read()? else { continue }
+        let list = p
+        while list.next()? is .Some(x) {
+            match x.read()? {
+                .Number(n) => {
+                    numbers += 1
+                    if x.kind == 1 { assert n == 30_000 }
+                    if x.kind == 4 { assert n == (1 << 62) - 1 }
+                }
+                .Source(name) => { names += 1; assert name.eq(NAME) }
+                _ => assert false
+            }
+        }
+    }
+    assert numbers == 7 && names == 1
+}
+
+test "QUIC: a retry has to prove that it saw the client" {
+    for version in [centrifuge.QUIC_1, centrifuge.QUIC_2] {
+        let (client, server, retry) = samples(version)
+        let p = centrifuge.QuicPacket.of(retry)?
+        assert p.kind is .Retry && p.token.eq(std.bytes.of_str("token")) && p.data.len() == 16
+        assert p.source.eq(SERVER) && p.target.is_empty()
+        let taken = centrifuge.QuicStep { used: retry.len(), part: .Retry { taken: true } }
+        let ignored = centrifuge.QuicStep { used: retry.len(), part: .Retry { taken: false } }
+        let q = centrifuge.Quic.new()
+        assert q.next(1, retry)? == .Some(ignored)
+        let _ = q.next(0, client)?
+        // Any byte that changes, and a retry of the client.
+        for i in [0u64, 7, 15, 16, 20, 21, 35] {
+            let bad = retry.clone()
+            bad[i] = bad[i] ^ 1
+            let r = try q.next(1, bad)
+            if r is .Ok(x) { assert x != .Some(taken) }
+        }
+        assert q.next(0, [])? == .Some(centrifuge.QuicStep { used: 0, part: .Message(1) })
+        assert q.next(0, retry)? == .Some(ignored)
+        assert q.next(1, retry)? == .Some(taken) && q.next(1, retry)? == .Some(ignored)
+        // What was sent before still opens.
+        assert q.next(0, client)? == .Some(centrifuge.QuicStep { used: 1200, part: .Opened(2) })
+        // The same words again aren't another message.
+        assert q.next(0, [])? is .None && !q.conflict(0)
+        // After the real answer a retry comes too late.
+        let r = centrifuge.Quic.new()
+        let _ = r.next(0, client)?
+        let _ = r.next(1, server)?
+        let _ = r.next(1, [])?
+        assert r.next(1, retry)? == .Some(ignored)
+    }
+}
+
+fn put_varint(mut b: Vec<u8>, n: u64) {
+    if n < 64 { b.push(n.to_u8()); return }
+    if n < 16_384 { b.push_u16_be((n | 0x4000).to_u16()); return }
+    b.push_u32_be((n | 0x8000_0000).to_u32())
+}
+
+/// One end of a made-up connection.
+struct End {
+    version: u32 = centrifuge.QUIC_1
+    /// The keys come from this.
+    name: Vec<u8>
+    server: bool = false
+    target: Vec<u8>
+    source: Vec<u8>
+    token: Vec<u8> = []
+    /// How many bytes of the packet's number are sent.
+    width: u64 = 2
+    /// Bits that should be 0.
+    reserved: u8 = 0
+}
+
+/// A packet with these frames, sealed the way an end does it.
+fn End.packet(e: End, number: u64, frames: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let two = e.version == centrifuge.QUIC_2
+    b.push((if two { 0xd0u8 } else { 0xc0 }) | e.reserved | (e.width - 1).to_u8())
+    b.push_u32_be(e.version)
+    for id in [e.target.clone(), e.source.clone()] {
+        b.push(id.len().to_u8())
+        b.push_bytes(id)
+    }
+    put_varint(mut b, e.token.len())
+    b.push_bytes(e.token)
+    put_varint(mut b, e.width + frames.len() + 16)
+    let at = b.len()
+    for i in 0..e.width { b.push(((number >> (8 * (e.width - 1 - i))) & 255).to_u8()) }
+    let keys = centrifuge.quic_keys(e.version, e.name, e.server)
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(
+        keys.key, centrifuge.quic_nonce(keys, number), b, frames, mut sealed
+    ) catch { _ => assert false }
+    b.push_bytes(sealed)
+    let mask = centrifuge.quic_mask(keys, b[at + 4..at + 20])
+    b[0] = b[0] ^ (mask[0] & 15)
+    for i in 0..e.width { b[at + i] = b[at + i] ^ mask[1 + i] }
+    b
+}
+
+fn crypto(offset: u64, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [6]
+    put_varint(mut b, offset)
+    put_varint(mut b, data.len())
+    b.push_bytes(data)
+    b
+}
+
+fn message(kind: u8, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = [kind, 0, (size >> 8).to_u8(), (size & 255).to_u8()]
+    for i in 0..size { b.push((i * 7 & 255).to_u8()) }
+    b
+}
+
+fn client() -> End { End { name: NAME.to_vec(), target: NAME.to_vec(), source: [1, 2, 3] } }
+fn server() -> End {
+    End { name: NAME.to_vec(), server: true, target: [1, 2, 3], source: SERVER.to_vec() }
+}
+
+fn opened(size: u64, number: u64) -> Option<centrifuge.QuicStep> {
+    .Some(centrifuge.QuicStep { used: size, part: .Opened(number) })
+}
+fn hidden(size: u64, kind: centrifuge.QuicKind) -> Option<centrifuge.QuicStep> {
+    .Some(centrifuge.QuicStep { used: size, part: .Hidden(kind) })
+}
+fn said(kind: u8) -> Option<centrifuge.QuicStep> {
+    .Some(centrifuge.QuicStep { used: 0, part: .Message(kind) })
+}
+
+test "QUIC: a hello in pieces, in any order, over several packets" {
+    let m = message(1, 700)
+    let q = centrifuge.Quic.new()
+    let first: Vec<u8> = crypto(500, m[500..])
+    first.push_bytes([1, 0, 0])
+    first.push_bytes(crypto(100, m[100..300]))
+    let a = client().packet(0, first)
+    assert q.next(0, a)? == opened(a.len(), 0) && q.next(0, [])? is .None
+    let b = client().packet(1, crypto(0, m[..100]))
+    assert q.next(0, b)? == opened(b.len(), 1) && q.next(0, [])? is .None
+    let c = client().packet(2, crypto(250, m[250..510]))
+    assert q.next(0, c)? == opened(c.len(), 2) && q.next(0, [])? == said(1)
+    assert q.message(0).eq(m[4..]) && !q.conflict(0) && q.next(0, [])? is .None
+    // Different bytes for a place that was filled.
+    let d = client().packet(3, crypto(8, [0xee]))
+    assert q.next(0, d)? == opened(d.len(), 3) && q.conflict(0) && !q.conflict(1)
+    assert q.message(0).eq(m[4..])
+    // A second hello after the first, and two messages at once.
+    let two = message(1, 30)
+    two.push_bytes(message(9, 0))
+    let e = client().packet(4, crypto(704, two))
+    assert q.next(0, e)? == opened(e.len(), 4)
+    assert q.next(0, [])? == said(1) && q.message(0).len() == 30
+    assert q.next(0, [])? == said(9) && q.message(0).is_empty() && q.next(0, [])? is .None
+}
+
+test "QUIC: a datagram has several packets" {
+    let q = centrifuge.Quic.new()
+    let one = client().packet(0, crypto(0, message(1, 50)))
+    let _ = q.next(0, one)?
+    let _ = q.next(0, [])?
+    let b = server().packet(0, crypto(0, message(2, 60)))
+    let first = b.len()
+    let hand: Vec<u8> = [0xe3, 0, 0, 0, 1, 3, 1, 2, 3, 8]
+    hand.push_bytes(SERVER)
+    hand.push_bytes([5, 9, 9, 9, 9, 9])
+    b.push_bytes(hand)
+    b.push_bytes([0x61, 1, 2, 3, 7, 7])
+    assert q.next(1, b)? == opened(first, 0) && q.next(1, b[first..])? == said(2)
+    assert q.next(1, b[first..])? == hidden(hand.len(), .Handshake)
+    assert centrifuge.quic_starts(one) && !centrifuge.quic_starts(hand)
+    let at = first + hand.len()
+    let p = centrifuge.QuicPacket.of(b[at..], q.target_size(1))?
+    assert p.kind is .Short && p.target.eq([1, 2, 3]) && p.data.eq([7, 7])
+    assert p.spin() == .Some(true) && p.version == 0
+    assert q.next(1, b[at..])? == hidden(6, .Short)
+    assert q.next(1, [0, 0, 0])? == .Some(centrifuge.QuicStep { used: 3, part: .Rest })
+    // Without the handshake nobody knows how long the name is.
+    assert centrifuge.QuicPacket.of(b[at..])?.target.is_empty()
+}
+
+test "QUIC: what doesn't fit isn't opened" {
+    let q = centrifuge.Quic.new()
+    // The server first: its keys come from a name that wasn't seen.
+    let s = server().packet(0, crypto(0, message(2, 60)))
+    assert q.next(1, s)? == hidden(s.len(), .Initial) && q.client().is_none()
+    let c = client().packet(0, crypto(0, message(1, 50)))
+    for i in [c.len() - 1, c.len() - 17, 30, 20, 5] {
+        let bad = c.clone()
+        bad[i] = bad[i] ^ 4
+        let r = try q.next(0, bad)
+        if r is .Ok(x) { assert x == hidden(c.len(), .Initial) }
+        assert q.client().is_none()
+    }
+    assert q.next(0, c)? == opened(c.len(), 0)
+    // Too short for the sample.
+    let tiny: Vec<u8> = [0xc0, 0, 0, 0, 1, 0, 0, 0, 19]
+    for _ in 0..19 { tiny.push(1) }
+    let _ = q.next(0, [])?
+    assert q.next(0, tiny)? == hidden(28, .Initial)
+    // Neither side can use the keys of the other.
+    let wrong = server()
+    wrong.server = false
+    wrong.target = [9]
+    let w = wrong.packet(1, [1, 1, 1, 1])
+    assert q.next(1, w)? == hidden(w.len(), .Initial)
+}
+
+test "QUIC: the server may take another version, and a new connection may follow" {
+    let q = centrifuge.Quic.new()
+    let c = client().packet(0, crypto(0, message(1, 50)))
+    assert q.next(0, c)? == opened(c.len(), 0) && q.next(0, [])? == said(1)
+    let e = server()
+    e.version = centrifuge.QUIC_2
+    let s = e.packet(0, crypto(0, message(2, 60)))
+    assert q.next(1, s)? == opened(s.len(), 0) && q.next(1, [])? == said(2)
+    // The client goes on in that version, and with the name that the server chose.
+    let f = client()
+    f.version = centrifuge.QUIC_2
+    f.target = SERVER.to_vec()
+    let more = f.packet(1, [2, 0, 0, 0, 0])
+    assert q.next(0, more)? == opened(more.len(), 1)
+    let n = client()
+    n.name = [7, 7, 7, 7, 7, 7, 7, 7]
+    n.target = [7, 7, 7, 7, 7, 7, 7, 7]
+    let b = n.packet(0, crypto(0, message(1, 90)))
+    assert q.next(0, b)? == opened(b.len(), 0) && q.next(0, [])? == said(1)
+    assert q.message(0).len() == 90 && !q.conflict(0) && q.message(1).is_empty()
+}
+
+test "QUIC: after a retry the keys come from the name in it" {
+    let (c, _, retry) = samples(centrifuge.QUIC_1)
+    let q = centrifuge.Quic.new()
+    let _ = q.next(0, c)?
+    let _ = q.next(0, [])?
+    let _ = q.next(1, retry)?
+    let e = client()
+    e.name = SERVER.to_vec()
+    e.target = SERVER.to_vec()
+    e.token = std.bytes.of_str("token")
+    let b = e.packet(3, crypto(0, centrifuge.quic_examples_tests.hello()[4..]))
+    let _ = b.len()
+    assert centrifuge.QuicPacket.of(b)?.token.len() == 5
+    assert q.next(0, b)? == opened(b.len(), 3) && q.next(0, [])? is .None && !q.conflict(0)
+    let s = server()
+    s.name = SERVER.to_vec()
+    let a = s.packet(0, crypto(0, message(2, 60)))
+    assert q.next(1, a)? == opened(a.len(), 0) && q.next(1, [])? == said(2)
+}
+
+/// A retry of version 1 for a packet to `before`.
+fn retry_for(before: [u8], source: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0xf0, 0, 0, 0, 1, 3, 1, 2, 3, source.len().to_u8()]
+    b.push_bytes(source)
+    b.push(9)
+    let all: Vec<u8> = [before.len().to_u8()]
+    all.push_bytes(before)
+    all.push_bytes(b)
+    let tag = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(
+        centrifuge.QUIC_RETRY_KEY_1, centrifuge.QUIC_RETRY_NONCE_1, all, [], mut tag
+    ) catch { _ => assert false }
+    b.push_bytes(tag)
+    b
+}
+
+test "QUIC: one retry is enough" {
+    let q = centrifuge.Quic.new()
+    let c = client().packet(0, crypto(0, message(1, 50)))
+    let _ = q.next(0, c)?
+    let _ = q.next(0, [])?
+    let one = retry_for(NAME, SERVER)
+    let two = retry_for(SERVER, [4, 4])
+    let taken = centrifuge.QuicPart.Retry { taken: true }
+    assert q.next(1, one)? == .Some(centrifuge.QuicStep { used: one.len(), part: taken })
+    let ignored = centrifuge.QuicPart.Retry { taken: false }
+    assert q.next(1, two)? == .Some(centrifuge.QuicStep { used: two.len(), part: ignored })
+    // The server's answer has the new keys, also if the client's packet wasn't seen.
+    let s = server()
+    s.name = SERVER.to_vec()
+    let a = s.packet(0, crypto(0, message(2, 60)))
+    assert q.next(1, a)? == opened(a.len(), 0) && q.next(1, [])? == said(2)
+}
+
+test "QUIC: the client may have taken a retry that was seen later, or not at all" {
+    let (c, _, retry) = samples(centrifuge.QUIC_1)
+    let hello = centrifuge.quic_examples_tests.hello()[4..].to_vec()
+    for seen in [true, false] {
+        let q = centrifuge.Quic.new()
+        let _ = q.next(0, c)?
+        let _ = q.next(0, [])?
+        if seen { let _ = q.next(1, retry)? }
+        let e = client()
+        e.name = [5, 5, 5]
+        e.target = [5, 5, 5]
+        e.token = [1]
+        let b = e.packet(3, crypto(0, hello))
+        assert q.next(0, b)? == opened(b.len(), 3)
+        // Without the retry it looks like another connection, which says hello again.
+        let again = q.next(0, [])?
+        assert if seen { again is .None } else { again == said(1) }
+        let s = server()
+        s.name = [5, 5, 5]
+        let a = s.packet(0, crypto(0, message(2, 60)))
+        assert q.next(1, a)? == opened(a.len(), 0) && q.next(1, [])? == said(2)
+    }
+}
+
+test "QUIC: the number of a packet is the nearest that fits" {
+    assert centrifuge.quic_number(0xa82f_30eb, 0x9b32, 16) == 0xa82f_9b32
+    assert centrifuge.quic_number(0, 255, 8) == 255 && centrifuge.quic_number(0, 3, 8) == 3
+    assert centrifuge.quic_number(256, 255, 8) == 255 && centrifuge.quic_number(255, 0, 8) == 256
+    assert centrifuge.quic_number(256, 128, 8) == 384 && centrifuge.quic_number(256, 129, 8) == 129
+    assert centrifuge.quic_number(383, 0, 8) == 256 && centrifuge.quic_number(384, 0, 8) == 512
+    let q = centrifuge.Quic.new()
+    for number in [0u64, 100, 200, 300, 200, 420] {
+        let e = client()
+        e.width = 1
+        let b = e.packet(number, [1, 1, 1, 1])
+        assert q.next(0, b)? == opened(b.len(), number)
+    }
+}
+
+fn fault_in(frames: [u8]) -> Option<centrifuge.Fault> {
+    let q = centrifuge.Quic.new()
+    match try q.next(0, client().packet(0, frames)) { .Ok(_) => .None, .Err(f) => .Some(f) }
+}
+
+test "QUIC: frames that can't be" {
+    // 1 + 4 + 1 + 8 + 1 + 3 + 1 for the token + 1 for the length + 2 for the number.
+    let at: u64 = 22
+    let bad: [(Vec<u8>, centrifuge.Why, u64); 9] = [
+        ([1, 1, 1, 8, 0, 0], .Value, 3), ([0x40, 1, 0, 0], .Value, 0)
+        ([1, 1, 6, 0, 5, 1], .Short, 6)
+        ([2, 5, 0, 0, 6], .Value, 4), ([2, 5, 0, 1, 2, 2, 0], .Value, 5)
+        ([2, 5, 0, 1, 2, 1, 1], .Value, 6), ([2, 5, 0, 9, 0], .Short, 5)
+        ([0x1c, 0, 0, 3, 65], .Short, 5)
+        ([0x1d, 0, 0, 0], .Value, 0)
+    ]
+    for (frames, why, i) in bad {
+        assert fault_in(frames) == .Some(centrifuge.Fault { why, at: at + i })
+    }
+    assert fault_in([2, 5, 0, 1, 2, 1, 0]).is_none()
+    let e = client()
+    e.reserved = 4
+    let o = centrifuge.Quic.new()
+    let .Err(f) = try o.next(0, e.packet(0, [1, 1, 1, 1])) else { assert false; return }
+    assert f == centrifuge.Fault { why: .Value, at: 0 }
+    // A hello over the limit, in its place or by its own word.
+    assert fault_in(crypto(16_380, [1, 2, 3, 4])).is_none()
+    assert fault_in(crypto(16_381, [1, 2, 3, 4])) == .Some(centrifuge.Fault { why: .Large, at })
+    let q = centrifuge.Quic.new()
+    let _ = q.next(0, client().packet(0, crypto(0, [1, 0, 0x40, 0])))?
+    assert (try q.next(0, [])) is .Err(_)
+    // A number with no frames.
+    let none = client()
+    none.width = 4
+    let m = centrifuge.Quic.new()
+    let .Err(g) = try m.next(0, none.packet(0, [])) else { assert false; return }
+    assert g.why == .Short
+}
+
+test "QUIC: frames say what they mean" {
+    let f = centrifuge.QuicFrames.of([
+        3, 0x40, 100, 9, 2, 10, 0, 5, 0x40, 80, 0, 7, 8, 0x40, 99
+        1, 0x1c, 0x41, 0x28, 6, 2, 'n', 'o'
+    ])
+    if f.next()? is .Some(.Ack { largest, delay, ranges, marks }) {
+        let r = ranges
+        assert largest == 100 && delay == 9
+        assert r.next() == .Some((90, 100)) && r.next() == .Some((83, 88))
+        assert r.next() == .Some((1, 1)) && r.next().is_none()
+        assert marks == .Some(centrifuge.QuicMarks { ect0: 7, ect1: 8, congested: 99 })
+    } else { assert false }
+    assert f.next()? is .Some(.Ping)
+    if f.next()? is .Some(.Close { code, frame, reason }) {
+        assert code == 0x128 && frame == 6 && reason.eq(['n', 'o'])
+    } else { assert false }
+    assert f.next()? is .None
+}
+
+test "QUIC: headers that can't be" {
+    let q = centrifuge.Quic.new()
+    let names: Vec<u8> = [0xc0, 0, 0, 0, 1, 21]
+    for _ in 0..40 { names.push(0) }
+    assert (try centrifuge.QuicPacket.of(names)) is .Err(_)
+    // Versions that aren't known may have longer ones, and nothing else can be read.
+    names[4] = 9
+    let p = centrifuge.QuicPacket.of(names)?
+    assert p.kind is .Other && p.target.len() == 21 && p.source.is_empty() && p.data.len() == 18
+    assert q.next(0, names)? == hidden(46, .Other) && !centrifuge.quic_starts(names)
+    let list: Vec<u8> = [0x80, 0, 0, 0, 0, 1, 7, 2, 8, 8, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf]
+    let v = centrifuge.QuicPacket.of(list)?
+    assert v.kind is .Versions && v.target.eq([7]) && v.source.eq([8, 8]) && v.data.len() == 8
+    assert q.next(1, list)? == .Some(centrifuge.QuicStep { used: 18, part: .Versions })
+    assert (try centrifuge.QuicPacket.of(list[..17])) is .Err(_)
+    assert (try centrifuge.QuicPacket.of(list[..10])) is .Err(_)
+    assert (try centrifuge.QuicPacket.of([])) is .Err(_)
+    assert (try centrifuge.QuicPacket.of([0x41, 1], .Some(2))) is .Err(_)
+    for (first, kind) in [
+        (0xc0u8, "Retry"), (0xd0, "Initial"), (0xe0, "Early"), (0xf0, "Handshake")
+    ] {
+        let b: Vec<u8> = [first, 0x6b, 0x33, 0x43, 0xcf, 0, 0]
+        b.push_bytes(Vec.filled<u8>(16, 0))
+        assert "${centrifuge.QuicPacket.of(b)?.kind}" == "QuicKind.$kind"
+        b[1] = 0
+        b[2] = 0
+        b[3] = 0
+        b[4] = 1
+        let same = "${centrifuge.QuicPacket.of(b)?.kind}" == "QuicKind.$kind"
+        assert !same
+    }
+}
+
+test "QUIC: parameters" {
+    let p = centrifuge.QuicParameters.of([
+        17, 8, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf, 12, 0, 0x6a, 0xb2, 1, 5, 14, 2, 8, 9
+    ])
+    if p.next()? is .Some(x) {
+        if x.read()? is .Versions { chosen, all } { assert chosen == 1 && all.len() == 4 } else {
+            assert false
+        }
+    }
+    if p.next()? is .Some(x) { assert x.read()? is .Mark } else { assert false }
+    if p.next()? is .Some(x) {
+        assert x.kind == 0x2ab2 && (try x.read()) is .Err(_)
+    } else { assert false }
+    if p.next()? is .Some(x) { assert (try x.read()) is .Err(_) } else { assert false }
+    assert p.next()? is .None
+    let cut = centrifuge.QuicParameters.of([1, 2, 3])
+    assert (try cut.next()) is .Err(_)
+}
+
+fn on_port(port: u16, data: [u8], source: u16 = 40_000) -> str {
+    let b: Vec<u8> = [0x45, 0, 0, 0, 0, 9, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    b.put_u16_be(2, (28 + data.len()).to_u16())
+    b.push_u16_be(source)
+    b.push_u16_be(port)
+    b.push_u16_be((8 + data.len()).to_u16())
+    b.push_u16_be(0)
+    b.push_bytes(data)
+    let t = centrifuge.Tube.new()
+    centrifuge.spin(b, b.len(), .Raw, mut t)
+    "${t.layer(t.len() - 1).kind} ${t.stop()} ${t.layer(t.len() - 1).body}"
+}
+
+test "QUIC: found on its port, and on others by its version" {
+    let (c, _, _) = samples(centrifuge.QUIC_1)
+    assert on_port(443, c) == "Kind.Quic Stop.End 46" && on_port(4433, c) == on_port(443, c)
+    assert on_port(443, [0x41, 1, 2]) == "Kind.Quic Stop.End 29"
+    assert on_port(40_000, [0x41, 1, 2], 443) == "Kind.Quic Stop.End 29"
+    assert on_port(4433, [0x41, 1, 2]) == "Kind.Udp Stop.Data 28"
+    assert on_port(443, [0x0d, 1, 2]) == "Kind.Udp Stop.Data 28"
+    assert on_port(443, [0xc3, 'Q', '0', '4', '6', 0x50]) == "Kind.Udp Stop.Data 28"
+    c[4] = 2
+    assert on_port(4433, c) == "Kind.Udp Stop.Data 28"
+}
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+fn noise(mut d: Dice, size: u64) -> Vec<u8> { [(d.roll() & 255).to_u8() for _ in 0..size] }
+
+/// What a client says, in packets with pieces of it in any order, some of them twice.
+fn said_in_pieces(mut d: Dice, e: End, m: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < m.len() {
+        let end = std.num.min(m.len(), at + 1 + d.below(300))
+        // It may say a little again that was in the piece before.
+        let from = at - std.num.min(at, d.below(20))
+        parts.push(crypto(from, m[from..end]))
+        at = end
+    }
+    for i in 0..parts.len() {
+        let j = d.below(parts.len())
+        let (one, two) = (parts[i].clone(), parts[j].clone())
+        parts[i] = two
+        parts[j] = one
+    }
+    let (out, number): (Vec<Vec<u8>>, u64) = ([], 0)
+    for part in parts {
+        let p = part.clone()
+        p.push_bytes([0, 0, 1])
+        let sender = End {
+            version: e.version, name: e.name.clone(), target: e.target.clone()
+            source: e.source.clone(), token: e.token.clone(), width: 1 + d.below(4)
+        }
+        let b = sender.packet(number, p)
+        for _ in 0..1 + d.below(4) / 3 { out.push(b.clone()) }
+        number += 1 + d.below(40)
+    }
+    out
+}
+
+test "QUIC: hellos are heard as they were said, in any pieces" (seed: u64) {
+    let d = Dice { state: seed }
+    let q = centrifuge.Quic.new()
+    // One connection after the other, with the same addresses.
+    for _ in 0..20 {
+        let e = client()
+        e.name = noise(mut d, 8 + d.below(13))
+        e.target = e.name.clone()
+        e.source = noise(mut d, d.below(21))
+        e.token = noise(mut d, d.below(100))
+        if d.below(2) == 0 { e.version = centrifuge.QUIC_2 }
+        let m = message(1, 200 + d.below(2_000))
+        let heard: u64 = 0
+        for b in said_in_pieces(mut d, e, m) {
+            let .Some(s) = q.next(0, b)? else { assert false; return }
+            assert s.used == b.len() && s.part is .Opened(_)
+            if q.next(0, [])? == said(1) { heard += 1; assert q.message(0).eq(m[4..]) }
+        }
+        assert heard == 1 && !q.conflict(0)
+        let a = End {
+            version: e.version, name: e.name.clone(), server: true, target: e.source.clone()
+            source: noise(mut d, d.below(21))
+        }
+        let b = a.packet(d.below(200), crypto(0, message(2, 90)))
+        assert q.next(1, b)? is .Some(_) && q.next(1, [])? == said(2)
+    }
+}
+
+test "QUIC: damage never traps, and nothing wrong is heard" (seed: u64) {
+    let d = Dice { state: seed }
+    let (hidden, heard): (u64, u64) = (0, 0)
+    for _ in 0..20 {
+        let q = centrifuge.Quic.new()
+        let m = message(1, 200 + d.below(1_000))
+        for sent in said_in_pieces(mut d, client(), m) {
+            let b = sent.clone()
+            let side = d.below(16) / 15
+            if d.below(8) == 0 {
+                let i = if d.below(2) == 0 { d.below(b.len()) } else { d.below(30) }
+                b[i] = b[i] ^ (1 << d.below(8).to_u32()).to_u8()
+            }
+            let whole = if d.below(16) == 0 { d.below(b.len()) } else { b.len() }
+            let at: u64 = 0
+            for _ in 0..40 {
+                let step = q.next(side, b[at..whole]) catch { centrifuge.Fault { .. } => break }
+                let .Some(s) = step else { break }
+                at += s.used
+                if s.part is .Hidden(_) { hidden += 1 }
+                if s.part is .Message(kind) {
+                    heard += 1
+                    assert kind == 1 && q.message(side).eq(m[4..])
+                }
+            }
+        }
+    }
+    assert hidden > 0 && heard > 0
+}
+
+test "QUIC: noise never traps" (seed: u64) {
+    let d = Dice { state: seed }
+    let (frames, packets): (u64, u64) = (0, 0)
+    for _ in 0..2_000 {
+        let b = noise(mut d, 1 + d.below(80))
+        // Small numbers are often right.
+        for i in 0..b.len() { if d.below(2) == 0 { b[i] = b[i] & 7 } }
+        let f = centrifuge.QuicFrames.of(b)
+        let last: u64 = 0
+        while true {
+            let x = f.next() catch {
+                centrifuge.Fault { at, .. } => { assert at <= b.len(); break }
+            }
+            let .Some(frame) = x else { break }
+            frames += 1
+            if frame is .Ack { ranges, largest, .. } {
+                let (r, below) = (ranges, largest + 1)
+                while r.next() is .Some(y) { assert y.0 <= y.1 && y.1 < below; below = y.0 }
+            }
+            last += 1
+            assert last <= b.len()
+        }
+        let p = centrifuge.QuicParameters.of(b)
+        for _ in 0..=b.len() {
+            let x = p.next() catch { centrifuge.Fault { .. } => break }
+            let .Some(one) = x else { break }
+            let _ = try one.read()
+        }
+        b[0] = b[0] | 0xc0
+        let version: [u8; 4] = if d.below(2) == 0 { [0, 0, 0, 1] } else { [0x6b, 0x33, 0x43, 0xcf] }
+        if b.len() > 5 && d.below(8) > 0 { for i in 0..4 { b[1 + i] = version[i] } }
+        let h = centrifuge.QuicPacket.of(b) catch { centrifuge.Fault { .. } => continue }
+        packets += 1
+        assert h.size <= b.len() && h.size > 0 && h.data.len() < h.size
+    }
+    assert frames > 200 && packets > 100
+}
+
+@budget(max_heap_allocs: 0)
+fn hear(mut q: centrifuge.Quic, b: [u8]) -> u64 fails { centrifuge.Fault } {
+    let (at, count): (u64, u64) = (0, 0)
+    while q.next(0, b[at..])? is .Some(s) { at += s.used; count += 1 }
+    count
+}
+
+test "QUIC: opening packets allocates nothing" {
+    let q = centrifuge.Quic.new()
+    assert hear(mut q, centrifuge.quic_examples_tests.client_1())? == 2
+    // The name is the same, so this is the same hello in another version.
+    assert hear(mut q, centrifuge.quic_examples_tests.client_2())? == 1
+    assert hear(mut q, centrifuge.quic_examples_tests.server_1())? == 1
+}

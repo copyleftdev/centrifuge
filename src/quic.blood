@@ -1,0 +1,302 @@
+/// QUIC 1 and 2 (RFC 8999, 9000 and 9369): the packets of a datagram as anybody can see them, and
+/// the frames and parameters of the first ones. `Quic` opens those.
+namespace centrifuge
+
+pub const QUIC_1: u32 = 1
+pub const QUIC_2: u32 = 0x6b33_43cf
+/// The longest name of a connection in both versions.
+const QUIC_ID_MAX: u64 = 20
+const QUIC_TAG: u64 = 16
+
+@derive(Copy, Eq, std.Show)
+pub enum QuicKind {
+    Initial
+    /// Data that is sent before the server has answered.
+    Early
+    Handshake
+    /// The server wants a proof of the client's address first.
+    Retry
+    /// The server doesn't speak the client's version, and lists its own.
+    Versions
+    Short
+    /// Of a version that isn't known here. Only its names can be read.
+    Other
+}
+
+@derive(Copy)
+pub struct QuicPacket {
+    pub kind: QuicKind
+    /// 0 for `Versions` and `Short`.
+    pub version: u32
+    /// The name that the receiver has for the connection, and that of the sender.
+    pub target: [u8]
+    pub source: [u8]
+    /// Proves the client's address. Only `Initial` and `Retry` have it.
+    pub token: [u8]
+    /// What is left: the versions, 4 bytes each, the 16 bytes that prove a `Retry`, or all from the
+    /// number of the packet on, which is encrypted.
+    pub data: [u8]
+    /// How long the packet is. Others may follow in the same datagram.
+    pub size: u64
+    priv first: u8
+}
+
+/// The packet at the start. Short ones don't say how long the name of their target is, so without
+/// it that is a part of `data`.
+pub fn QuicPacket.of(
+    b: [u8], target_size: Option<u64> = .None
+) -> QuicPacket fails { Fault } {
+    expect_bytes(b, 1)?
+    if b[0] < 0x80 {
+        let end = 1 + (target_size ?? 0)
+        expect_bytes(b, end)?
+        return QuicPacket {
+            kind: .Short, version: 0, target: b[1..end], source: b[..0], token: b[..0]
+            data: b[end..], size: b.len(), first: b[0]
+        }
+    }
+    expect_bytes(b, 5)?
+    let version = std.bytes.load_u32_be(b, 1)
+    let kind = long_kind(version, b[0])
+    let source = sized(b, 5, 1)?
+    let at = sized(b, source, 1)?
+    let known = !(kind is .Other) && !(kind is .Versions)
+    if known && source - 6 > QUIC_ID_MAX { fail Fault { why: .Value, at: 5 } }
+    if known && at - source - 1 > QUIC_ID_MAX { fail Fault { why: .Value, at: source } }
+    let (from, to, end) = match kind {
+        .Initial | .Early | .Handshake => measured(b, at, kind)?
+        .Retry => {
+            expect_bytes(b, at + QUIC_TAG)?
+            (at, b.len() - QUIC_TAG, b.len())
+        }
+        .Versions => {
+            groups(b[at..], 4) catch { Fault { why, at: i } => fail Fault { why, at: at + i } }
+            (at, at, b.len())
+        }
+        _ => (at, at, b.len())
+    }
+    // The length of what is encrypted is between the token and the data.
+    let data = if kind is .Initial || kind is .Early || kind is .Handshake {
+        varint(b, to)?.1
+    } else { to }
+    QuicPacket {
+        kind, version, target: b[6..source], source: b[source + 1..at], token: b[from..to]
+        data: b[data..end], size: end, first: b[0]
+    }
+}
+
+/// Where the token is, and where the packet ends.
+priv fn measured(b: [u8], at: u64, kind: QuicKind) -> (u64, u64, u64) fails { Fault } {
+    let (from, to) = (at, at)
+    if kind is .Initial {
+        let (size, start) = varint(b, at)?
+        expect_bytes(b, start + size)?
+        from = start
+        to = start + size
+    }
+    let (length, data) = varint(b, to)?
+    expect_bytes(b, data + length)?
+    (from, to, data + length)
+}
+
+/// If this starts a connection of a known version. That takes more than 32 bits to be right, so it
+/// can be asked on any port.
+pub fn quic_starts(b: [u8]) -> bool {
+    if b.len() == 0 || b[0] & 0xc0 != 0xc0 { return false }
+    let p = QuicPacket.of(b) catch { Fault { .. } => return false }
+    p.kind is .Initial
+}
+
+priv fn long_kind(version: u32, first: u8) -> QuicKind {
+    if version == 0 { return .Versions }
+    if version != QUIC_1 && version != QUIC_2 { return .Other }
+    // Version 2 counts from another start, so that nobody relies on these numbers.
+    let n = (first >> 4) & 3
+    match if version == QUIC_2 { (n + 3) & 3 } else { n } {
+        0 => .Initial
+        1 => .Early
+        2 => .Handshake
+        _ => .Retry
+    }
+}
+
+/// Always set, unless both ends agreed to hide it (RFC 9287). In `Versions` it means nothing.
+pub fn QuicPacket.fixed(p: QuicPacket) -> bool { p.first & 0x40 != 0 }
+/// Changes once in each round trip, so that it can be measured. Only short packets have it, and
+/// some programs set it at random.
+pub fn QuicPacket.spin(p: QuicPacket) -> Option<bool> {
+    if p.kind is .Short { .Some(p.first & 0x20 != 0) } else { .None }
+}
+
+/// A number whose first two bits say how long it is, and where it ends.
+fn varint(b: [u8], at: u64) -> (u64, u64) fails { Fault } {
+    expect_bytes(b, at + 1)?
+    let size: u64 = 1 << (b[at] >> 6).to_u64()
+    expect_bytes(b, at + size)?
+    let n = (b[at] & 63).to_u64()
+    for i in 1..size { n = n << 8 | b[at + i].to_u64() }
+    (n, at + size)
+}
+
+/// The frames of a packet of kind `Initial`, which may only have these.
+@derive(Copy)
+pub struct QuicFrames { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub enum QuicFrame {
+    /// So many bytes of it.
+    Padding(u64)
+    Ping
+    /// The packets that came, the newest first. The delay is in a unit that is a secret of the two.
+    Ack { largest: u64, delay: u64, ranges: QuicRanges, marks: Option<QuicMarks> }
+    /// A piece of the handshake.
+    Crypto { offset: u64, data: [u8] }
+    /// The end. 0x100 and more are alerts of TLS. `frame` is the kind that was wrong, or 0.
+    Close { code: u64, frame: u64, reason: [u8] }
+}
+
+/// How many packets came with each mark for congestion (RFC 3168).
+@derive(Copy, Eq, std.Show)
+pub struct QuicMarks { pub ect0: u64, pub ect1: u64, pub congested: u64 }
+
+pub fn QuicFrames.of(b: [u8]) -> QuicFrames { QuicFrames { raw: b } }
+
+pub fn QuicFrames.next(mut f: QuicFrames) -> Option<QuicFrame> fails { Fault } {
+    let (b, at) = (f.raw, f.at)
+    if at == b.len() { return .None }
+    match b[at] {
+        0 => {
+            while f.at < b.len() && b[f.at] == 0 { f.at += 1 }
+            .Some(.Padding(f.at - at))
+        }
+        1 => { f.at += 1; .Some(.Ping) }
+        2 | 3 => {
+            let (largest, x) = varint(b, at + 1)?
+            let (delay, count_at) = varint(b, x)?
+            let (count, first) = varint(b, count_at)?
+            let end = ranges_end(b, first, largest, count)?
+            let marks: Option<QuicMarks> = .None
+            f.at = end
+            if b[at] == 3 {
+                let (ect0, one) = varint(b, end)?
+                let (ect1, two) = varint(b, one)?
+                let (congested, three) = varint(b, two)?
+                marks = .Some(QuicMarks { ect0, ect1, congested })
+                f.at = three
+            }
+            let ranges = QuicRanges { raw: b[first..end], top: largest }
+            .Some(.Ack { largest, delay, ranges, marks })
+        }
+        6 => {
+            let (offset, x) = varint(b, at + 1)?
+            let (size, data) = varint(b, x)?
+            expect_bytes(b, data + size)?
+            f.at = data + size
+            .Some(.Crypto { offset, data: b[data..f.at] })
+        }
+        0x1c => {
+            let (code, x) = varint(b, at + 1)?
+            let (frame, y) = varint(b, x)?
+            let (size, reason) = varint(b, y)?
+            expect_bytes(b, reason + size)?
+            f.at = reason + size
+            .Some(.Close { code, frame, reason: b[reason..f.at] })
+        }
+        _ => fail Fault { why: .Value, at }
+    }
+}
+
+/// Packets that came, from the first to the last of each range.
+@derive(Copy)
+pub struct QuicRanges { priv raw: [u8], priv top: u64, priv at: u64 = 0 }
+
+pub fn QuicRanges.next(mut r: QuicRanges) -> Option<(u64, u64)> {
+    if r.at == r.raw.len() { return .None }
+    // All of it was checked when the frame was read.
+    let range = range_at(r.raw, r.at, r.top) catch { Fault { .. } => return .None }
+    r.at = range.2
+    r.top = range.0
+    .Some((range.0, range.1))
+}
+
+/// The first and the last packet of a range, and where the next range is. All but the first range
+/// start with the gap from the one before, whose first packet is `top`.
+priv fn range_at(b: [u8], at: u64, top: u64) -> (u64, u64, u64) fails { Fault } {
+    let (last, from) = (top, at)
+    if at > 0 {
+        let (gap, x) = varint(b, at)?
+        if top < gap + 2 { fail Fault { why: .Value, at } }
+        last = top - gap - 2
+        from = x
+    }
+    let (more, end) = varint(b, from)?
+    if more > last { fail Fault { why: .Value, at: from } }
+    (last - more, last, end)
+}
+
+priv fn ranges_end(b: [u8], from: u64, largest: u64, count: u64) -> u64 fails { Fault } {
+    let (at, top): (u64, u64) = (0, largest)
+    let rest = b[from..]
+    // Each takes 2 bytes, so a count that can't be ends here soon.
+    for _ in 0..=count {
+        let range = range_at(rest, at, top) catch {
+            Fault { why, at: i } => fail Fault { why, at: from + i }
+        }
+        top = range.0
+        at = range.2
+    }
+    from + at
+}
+
+/// What the client tells the server about itself in its hello (RFC 9000, 18). The server's answer
+/// is encrypted.
+@derive(Copy)
+pub struct QuicParameters { priv raw: [u8], priv at: u64 = 0 }
+
+@derive(Copy)
+pub struct QuicParameter { pub kind: u64, pub data: [u8] }
+
+pub fn QuicParameters.of(b: [u8]) -> QuicParameters { QuicParameters { raw: b } }
+
+pub fn QuicParameters.next(mut p: QuicParameters) -> Option<QuicParameter> fails { Fault } {
+    if p.at == p.raw.len() { return .None }
+    let (kind, x) = varint(p.raw, p.at)?
+    let (size, data) = varint(p.raw, x)?
+    expect_bytes(p.raw, data + size)?
+    p.at = data + size
+    .Some(QuicParameter { kind, data: p.raw[data..p.at] })
+}
+
+@derive(Copy)
+pub enum QuicParameterData {
+    /// Limits, in bytes, streams, connections or milliseconds.
+    Number(u64)
+    /// It says all by being there.
+    Mark
+    /// The name that the client has for the connection.
+    Source([u8])
+    /// The version it uses, and all it could use, 4 bytes each (RFC 9368).
+    Versions { chosen: u32, all: [u8] }
+    Other
+}
+
+pub fn QuicParameter.read(p: QuicParameter) -> QuicParameterData fails { Fault } {
+    let b = p.data
+    match p.kind {
+        1 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 14 | 32 => {
+            let (n, end) = varint(b, 0)?
+            if end != b.len() { fail Fault { why: .Value, at: end } }
+            .Number(n)
+        }
+        12 | 0x2ab2 => { sized_as(b, 0)?; .Mark }
+        15 => {
+            if b.len() > QUIC_ID_MAX { fail Fault { why: .Value, at: QUIC_ID_MAX } }
+            .Source(b)
+        }
+        17 => {
+            groups(b, 4)?
+            .Versions { chosen: std.bytes.load_u32_be(b, 0), all: b[4..] }
+        }
+        _ => .Other
+    }
+}

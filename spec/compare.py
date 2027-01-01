@@ -30,7 +30,7 @@ def fields():
     names = set()
     for f in (ROOT / "examples/spin/src").glob("*.blood"):
         names |= set(re.findall(r'"((?:frame|eth|vlan|llc|sll|arp|ipv?6?|ah|tcp|udp|dns|icmp|mpls|gre|vxlan'
-                                r'|geneve|igmp|sctp|dhcp|dhcpv6|ntp)'
+                                r'|geneve|igmp|sctp|dhcp|dhcpv6|ntp|quic)'
                                 r'\.[a-z0-9_.]+)"', f.read_text()))
     for n in ("icmp", "icmpv6"):
         names |= {f"{n}.type", f"{n}.code", f"{n}.checksum", f"{n}.checksum.status"}
@@ -118,6 +118,9 @@ def comparable(name, values, got):
     if name in ("ntp.ppoll", "ntp.stratum", "ntp.precision") and mode == ["7"]:
         # Of the clocks in a list, whose form depends on the program.
         return []
+    if name == "quic.dcid":
+        # Short packets don't say how long this is. tshark has it from other packets.
+        return values[:sum(n != "0" for n in got.get("quic.dcil", []))]
     return values
 
 
@@ -153,6 +156,8 @@ def explain(name, mine, theirs, protocols, got, stops):
         return "the whole message is here, though the frame was cut"
     if "0" in got.get("ip.len", []) + got.get("ipv6.plen", []):
         return "a packet with length 0, which is read up to the end of the frame here"
+    if name == "quic.packet_length" and int(got["frame.len"][0]) > int(got["frame.cap_len"][0]):
+        return "tshark counts bytes that the capture doesn't have"
     if name == "frame.time_epoch" and (theirs[0][0] == "-" or "(" in theirs[0]
                                        or abs(float(mine[0]) - float(theirs[0])) >= 1):
         return "the file has a time that can't be"

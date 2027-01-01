@@ -52,8 +52,8 @@ if streams.add(frame, tube) is .Turn(t) {
 
 ## TLS and HTTP
 
-Both read one direction's bytes, as `streams.ready` has them, and say how many they used. A message may
-be spread over any number of packets.
+They read one direction's bytes, as `streams.ready` has them, and say how many they used. A message
+may be spread over any number of packets.
 
 ```blood
 match centrifuge.speech(bytes) { .Tls => .., .Http => .., .Http2 => .., _ => .. }  // on any port
@@ -94,6 +94,34 @@ if http2.next(side, bytes)? is .Some(s) {              // one `Http2.new()` for 
   In HTTP/2, one that would be another message in HTTP/1 is `malformed`. Whether a body is as long as
   its `content-length` says isn't checked there.
 
+## QUIC
+
+The first packets of a QUIC connection are encrypted with keys that anybody can work out from the
+packet itself. `Quic` does that, and finds the hellos of both sides in them.
+
+```blood
+let quic = centrifuge.Quic.new()                       // one for each pair of addresses and ports
+let at: u64 = 0
+while quic.next(side, datagram[at..])? is .Some(s) {   // side 0 or 1, for who sent it
+    at += s.used
+    if s.part is .Message(1) {
+        let name = centrifuge.TlsClientHello.of(quic.message(side))?.server()?
+    }
+}
+```
+
+`examples/talk` does this too.
+
+- **Only these first packets are opened.** Everything after both hellos has secret keys, and only
+  the headers can be read. That includes HTTP/3.
+- **A packet opens with the right keys or not at all.** Damaged ones come out as `Hidden`. Anybody
+  who sees the first packet has these keys too, so a hello that opens isn't proof of who sent it.
+- **Hellos may be in pieces.** They are put together in any order, over several packets. Different
+  bytes for the same place are a `conflict`, and the first ones stay.
+- **Detours are followed.** That is a retry by the server, which has to prove that it saw the
+  client, a change of version, and a new connection with the same addresses.
+- **It is found on any port** if its first packet is seen. After that, `spin` only knows it on 443.
+
 ## What it reads
 
 | | |
@@ -107,30 +135,34 @@ if http2.next(side, bytes)? is .Some(s) {              // one `Http2.new()` for 
 | Application | DNS, mDNS and LLMNR: 27 record types, EDNS, DNSSEC, SVCB and HTTPS |
 | Setting up | DHCP and BOOTP, also with options in the fields for names, relays and routes. DHCPv6 with options inside of options and through relays. NTP 3 and 4 with its fields, NTS and proofs, and its messages for managing a server |
 | Secured | TLS records, alerts and handshake messages. Hellos with server name, ALPN, versions, groups, signatures and keys. Certificates as DER |
+| QUIC | Versions 1 and 2: all headers, several packets in a datagram, tokens, retries and lists of versions. In the first packets: numbers, all frames, both hellos, and the client's parameters |
 | Web | HTTP/2 without TLS: all frames, HPACK, bodies, trailers, pushes, padding and settings. HTTP/1.0 and 1.1: heads, fields, bodies by length, chunks or close, trailers, pipelines, and switches to another protocol |
 | Put together | IPv4 and IPv6 fragments, TCP streams |
 | Checksums | IP, TCP, UDP, SCTP, ICMP, IGMP, GRE, also those a network card was still to finish |
 
-Not yet: QUIC, what is inside a certificate, PPP, ERSPAN, NSH, the bodies of most ICMP messages,
-what rare DHCP options mean (they are given as bytes), the lists in NTP's private messages, and putting SCTP messages back together that were sent in pieces.
-What an MPLS label stands for isn't in the packet: IP is found by its version, and anything else, like
-Ethernet over MPLS, is given as data. `spin` only reads DNS over TCP if a segment starts with a
-message and holds all of it.
+Not yet: HTTP/3 and anything else that needs secret keys, what is inside a certificate, PPP, ERSPAN,
+NSH, the bodies of most ICMP messages, what rare DHCP options mean (they are given as bytes), the
+lists in NTP's private messages, and putting SCTP messages back together that were sent in pieces.
+What an MPLS label stands for isn't in the packet: IP is found by its version, and anything else,
+like Ethernet over MPLS, is given as data. `spin` only reads DNS over TCP if a segment starts with a
+message and holds all of it. QUIC's drafts before version 1 are only recognised.
 
 ## How it was checked
 
 | | |
 |---|---|
-| Against Wireshark | `spec/compare.py` compares 287 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,529 frames are the same in every field. In 803 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 44 the two differ on purpose, and the script gives the reason. |
+| Against Wireshark | `spec/compare.py` compares 302 fields with tshark 4.4.19, over the 831 test captures of the tcpdump project and 268 DNS messages from a public resolver. No unexplained difference. 9,524 frames are the same in every field. In 806 we stop earlier, at a protocol that isn't read here or at a broken header, and agree up to there. In 46 the two differ on purpose, and the script gives the reason. |
 | Made-up packets | The public captures have few IGMP, SCTP, DHCP, DHCPv6 and NTP packets, so `spec/made_up.py`, which shares no code with the library, writes 5,000 of each. In two such sets, 2.2 million values agree with tshark. Two things differ on purpose: one IGMP field is the coded byte there and seconds here, and when both names of a DHCP message hold options, tshark reads them in the other order than RFC 2131 says. |
 | Damaged input | 6 million damaged frames, half of them in tunnels, and as many damaged capture files: no trap, and no layer outside of the one around it. |
 | Real connections | `spec/real_traffic.py` lets 48 streams and 40 large datagrams of the Linux kernel cross a link that loses 3% of packets, repeats 2% and reorders them. In 6 runs of 8 to 10 MB, every byte was the one that the receiving program got. With about 75 frames taken out of each capture, exactly the missing bytes were reported as holes. |
 | Real TLS and HTTP | `spec/real_talk.py` records curl, OpenSSL and a pipelining client talking to nginx, once over a good link and once over one that loses 2% of packets. It covers TLS 1.2 and 1.3, a retry, refusals, client certificates, long certificate chains, HEAD, ranges, chunks both ways, compression, and HTTP/2 with parallel streams and long fields. In 45 recordings of each, 268,813 and 258,944 values are the same as in tshark, and 8,270 more on the bad link are in connections that tshark gave up on. On the good link it once missed an upload that was read here with the right checksum; why isn't known. Every whole file and every upload has the length and checksum of the original. Ranges and compressed bodies aren't compared, and tshark loses its way in the HTTP/1 pipeline, so there only the bodies are checked. |
 | Made-up HTTP/2 | `spec/made_up_http2.py` does what those programs rarely do: padding, pushes, blocks cut anywhere, tables that change their size. In 2,000 connections, all 954,569 values are the same as in tshark. The 12 examples of the HPACK RFC come out right, and 80,000 connections are heard as they were said, however they are cut into pieces. 160,000 damaged ones don't trap. |
+| Real QUIC | `spec/real_quic.py` records 24 HTTP/3 connections of curl and OpenSSL to nginx, once over a good link and once over one that loses 4% of packets and repeats 3%. Every server name comes out, also after retries and when a hello needs two packets. 10,803 values are the same as in tshark. 11 of the 48 connections aren't compared: there the server sent two retries, and tshark takes the second too, which clients ignore. In 311 short packets tshark shows no connection name, and we do, taking it to be as long as the one before. |
+| Made-up QUIC | `spec/made_up_quic.py`, which has its own encryption, does what those programs rarely do: version 2, changes of version, hellos cut anywhere, out of order and repeated. In two sets of 2,000 connections, all 727,873 values are the same as in tshark. The examples of RFC 9001 and RFC 9369 open right. 80,000 more hellos are heard as they were said, and as many damaged ones don't trap. |
 | Made-up TLS and HTTP | 80,000 HTTP connections and 60,000 TLS handshakes are heard as they were said, however they are cut into pieces. 700,000 damaged ones don't trap, and the cut changes nothing there either. |
 | Made-up connections | 1,000 seeds of a simulated network for streams and for fragments each, with loss, repeats, other segment boundaries, and sequence numbers that pass zero. |
-| The tests themselves | `spec/mistakes.py` plants 262 mistakes, one at a time. All are caught. |
-| Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 17 ns a frame, 48 ns with all checksums, and 77 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 18 to 19 ns for its layers. |
+| The tests themselves | `spec/mistakes.py` plants 306 mistakes, one at a time. All are caught. |
+| Speed | `examples/bench`, on 2,423 TCP and UDP frames from those captures (400 bytes on average), one core: 18 ns a frame, 52 ns with all checksums, and 78 ns with TCP streams put together too. The Rust crate etherparse 0.21.2 takes 18 to 19 ns for its layers. |
 
 tshark can't read 14 of the files at all, so those weren't compared.
 
